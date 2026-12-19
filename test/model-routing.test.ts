@@ -76,9 +76,32 @@ test("model API: exact model override beats gateway and auto, absent overrides r
   assert.equal(resolveModelApi({}, "gpt-alias", ids), "openai-completions");
 });
 
+test("model input TUI: enables Vision for one model, keeps it across edits and restores text only", async (t) => {
+  const original = { ...gateway.overrides!["gpt-alias"], maxTokens: 16384 };
+  const f = fixture(t, [{ ...gateway, overrides: { "gpt-alias": original } }]);
+  f.answers.push("Keep", "", "", "Keep", "Keep", "Text + image");
+  await gatewayCommand(f.pi, "overrides add gpt-alias", f.ctx);
+  assert.match(f.prompts.at(-1)!.title, /current: text\)/);
+  const saved = loadConfig().gateways[0];
+  assert.equal(validateGateway(saved), null);
+  assert.deepEqual(saved.overrides!["gpt-alias"], { ...original, input: ["text", "image"] });
+  assert.deepEqual(f.registrations[0].config.models!.map((m) => "input" in m && m.input), [["text", "image"], ["text"]]);
+
+  f.answers.push("Keep", "", "Keep", "Keep", "Keep");
+  await gatewayCommand(f.pi, "overrides add gpt-alias 300000", f.ctx);
+  assert.match(f.prompts.at(-1)!.title, /current: text \+ image/);
+  assert.deepEqual(loadConfig().gateways[0].overrides!["gpt-alias"].input, ["text", "image"]);
+
+  f.answers.push("Keep", "", "", "Keep", "Keep", "Text only");
+  await gatewayCommand(f.pi, "overrides add gpt-alias", f.ctx);
+  assert.deepEqual(loadConfig().gateways[0].overrides!["gpt-alias"].input, ["text"]);
+  const model = f.registrations.at(-1)!.config.models![0];
+  assert.deepEqual("input" in model && model.input, ["text"]);
+});
+
 test("model API TUI: API-only change saves, re-registers and preserves metadata, Speed and gateway", async (t) => {
   const f = fixture(t);
-  f.answers.push("gpt-alias", "Responses", "", "", "Keep", "Keep");
+  f.answers.push("gpt-alias", "Responses", "", "", "Keep", "Keep", "Keep");
   await gatewayCommand(f.pi, "overrides add", f.ctx);
   assert.match(f.prompts[0].title, /^Model ID/);
   assert.match(f.prompts[1].title, /effective: openai-completions/);
@@ -97,27 +120,27 @@ test("model API TUI: API-only change saves, re-registers and preserves metadata,
   assert.deepEqual(config.headers, gateway.headers);
   assert.match(f.notices.at(-1)!, /Subsequent requests/);
 
-  f.answers.push("Keep", "", "", "Keep", "Keep");
+  f.answers.push("Keep", "", "", "Keep", "Keep", "Keep");
   const before = fs.readFileSync(configPath(), "utf8");
   await gatewayCommand(f.pi, "overrides add gpt-alias", f.ctx);
-  assert.match(f.prompts.at(-5)!.choices!.at(-1)!, /Responses.*\(current\)/);
+  assert.match(f.prompts.at(-6)!.choices!.at(-1)!, /Responses.*\(current\)/);
   assert.equal(fs.readFileSync(configPath(), "utf8"), before);
   assert.equal(f.registrations.length, 1);
 });
 
 test("model API TUI: Auto removes only the api field, keeps explicit choices even when matching defaults", async (t) => {
   const f = fixture(t, [{ ...gateway, overrides: { "gpt-alias": { api: "openai-responses" } } }]);
-  f.answers.push("Auto", "", "", "Keep");
+  f.answers.push("Auto", "", "", "Keep", "Keep");
   await gatewayCommand(f.pi, "overrides add gpt-alias", f.ctx);
   assert.equal(loadConfig().gateways[0].overrides, undefined);
   assert.equal(f.registrations.at(-1)!.config.api, "openai-completions");
   assert.equal(f.registrations.at(-1)!.config.models![0].api, undefined);
   assert.deepEqual(loadConfig().gateways[0].speed, gateway.speed);
 
-  f.answers.push("Chat Completions", "", "", "Keep");
+  f.answers.push("Chat Completions", "", "", "Keep", "Keep");
   await gatewayCommand(f.pi, "overrides add gpt-alias", f.ctx);
   assert.deepEqual(loadConfig().gateways[0].overrides, { "gpt-alias": { api: "openai-completions" } });
-  f.answers.push("Keep", "", "", "Keep");
+  f.answers.push("Keep", "", "Keep", "Keep");
   await gatewayCommand(f.pi, "overrides add gpt-other 200000", f.ctx);
   assert.equal(loadConfig().gateways[0].overrides!["gpt-alias"].api, "openai-completions");
 });
@@ -128,16 +151,16 @@ test("model API TUI: API-only edits never clean other metadata, even fields equa
     "gpt-other": { contextWindow: 128000, reasoning: false },
   } };
   const f = fixture(t, [original]);
-  f.answers.push("Auto", "", "", "Keep");
+  f.answers.push("Auto", "", "", "Keep", "Keep");
   await gatewayCommand(f.pi, "overrides add gpt-alias", f.ctx);
   assert.deepEqual(loadConfig().gateways[0].overrides, {
     "gpt-alias": { contextWindow: 128000, maxTokens: 16384, reasoning: false },
     "gpt-other": original.overrides!["gpt-other"],
   });
-  f.answers.push("Responses", "", "", "Keep");
+  f.answers.push("Responses", "", "", "Keep", "Keep");
   await gatewayCommand(f.pi, "overrides add gpt-alias", f.ctx);
   assert.deepEqual(loadConfig().gateways[0], original);
-  f.answers.push("Keep", "", "Keep");
+  f.answers.push("Keep", "", "Keep", "Keep");
   await gatewayCommand(f.pi, "overrides add gpt-alias 300000", f.ctx);
   assert.deepEqual(loadConfig().gateways[0].overrides!["gpt-other"], original.overrides!["gpt-other"]);
   assert.equal(loadConfig().gateways[0].overrides!["gpt-alias"].api, "openai-responses");
@@ -149,6 +172,7 @@ test("model API TUI: cancelling any later dialog never persists the pending prot
   for (const answers of [
     [undefined], ["Responses", undefined], ["Responses", "", undefined],
     ["Responses", "", "", undefined], ["Responses", "", "", "Keep", undefined],
+    ["Responses", "", "", "Keep", "Keep", undefined],
   ]) {
     f.answers.push(...answers);
     await gatewayCommand(f.pi, "overrides add gpt-alias", f.ctx);
@@ -162,7 +186,7 @@ test("model API TUI: Auto keeps metadata and exact gateway isolation, while non-
     "gpt-alias": { ...gateway.overrides!["gpt-alias"], api: "openai-responses" },
   } };
   const f = fixture(t, [gateway, second]);
-  f.answers.push("second", "Auto", "", "", "Keep", "Keep");
+  f.answers.push("second", "Auto", "", "", "Keep", "Keep", "Keep");
   await gatewayCommand(f.pi, "overrides add gpt-alias", f.ctx);
   assert.deepEqual(loadConfig().gateways, [gateway, { ...gateway, name: "second" }]);
   assert.deepEqual(f.registrations.map((r) => r.name), ["second"]);
@@ -216,14 +240,14 @@ test("model API: save and apply failures give accurate feedback without losing o
   const f = fixture(t);
   const before = fs.readFileSync(configPath(), "utf8");
   const rename = t.mock.method(fs, "renameSync", () => { throw new Error("disk full"); });
-  f.answers.push("Responses", "", "", "Keep", "Keep");
+  f.answers.push("Responses", "", "", "Keep", "Keep", "Keep");
   await gatewayCommand(f.pi, "overrides add gpt-alias", f.ctx);
   assert.equal(fs.readFileSync(configPath(), "utf8"), before);
   assert.equal(f.registrations.length, 0);
   assert.match(f.notices.at(-1)!, /not saved.*disk full/);
   rename.mock.restore();
   t.mock.method(f.pi, "registerProvider", () => { throw new Error("registration failed"); });
-  f.answers.push("Responses", "", "", "Keep", "Keep");
+  f.answers.push("Responses", "", "", "Keep", "Keep", "Keep");
   await gatewayCommand(f.pi, "overrides add gpt-alias", f.ctx);
   assert.equal(loadConfig().gateways[0].overrides!["gpt-alias"].api, "openai-responses");
   assert.deepEqual(loadConfig().gateways[0].speed, gateway.speed);

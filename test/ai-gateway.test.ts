@@ -140,7 +140,7 @@ test("overrides TUI: saves extended levels, preserves metadata, and re-registers
         ui: {
           async select(title: string, choices: string[]) {
             if (title === "AI Gateway overrides") return "Add override";
-            if (title.startsWith("API routing:")) return "Keep";
+            if (title.startsWith("API routing:") || title.startsWith("Model input")) return "Keep";
             if (title === "Thinking support") return choices[scenario.existing ? 0 : scenario.disable ? 2 : 1];
             assert.match(title, /^Extended thinking levels/);
             assert.ok(choices.includes("Enable max only"));
@@ -291,6 +291,7 @@ function makeFixtureDir(): string {
         {
           id: "alpha",
           reasoning: true,
+          input: ["text", "image"],
           thinkingLevelMap: { high: "high", max: "max" },
           compat: { thinkingFormat: "deepseek" },
           contextWindow: 272000,
@@ -386,6 +387,8 @@ test("resolveModelApi: explicit gateway API takes precedence over automatic rout
 test("borrowMeta: borrows metadata for known models", () => {
   const catalog = buildCatalogIndex(makeFixtureDir());
   const meta = borrowMeta(catalog, "alpha");
+  assert.deepEqual(meta.input, ["text", "image"]);
+  assert.deepEqual(applyOverrides("alpha", meta, { alpha: { input: ["text"] } }).input, ["text"]);
   assert.equal(meta.reasoning, true);
   assert.equal(meta.maxTokens, 16384);
 });
@@ -394,6 +397,7 @@ test("borrowMeta: falls back to safe defaults for unknown models", () => {
   const catalog = buildCatalogIndex(makeFixtureDir());
   const meta = borrowMeta(catalog, "hy3-preview");
   assert.equal(meta.reasoning, false);
+  assert.deepEqual(meta.input, ["text"]);
   assert.equal(meta.contextWindow, 128000);
   assert.equal(meta.cost.input, 0);
 });
@@ -424,6 +428,16 @@ test("applyOverrides: returns base unchanged when overrides are undefined", () =
 test("validateGateway: rejects invalid overrides", () => {
   const gw = { name: "gw", baseUrl: "https://x/v1", apiKey: "sk-1", overrides: "bad" } as unknown as Parameters<typeof validateGateway>[0];
   assert.ok(validateGateway(gw));
+});
+
+test("validateGateway: model input requires text and optionally image", () => {
+  const gw = { name: "gw", baseUrl: "https://x/v1", apiKey: "sk-1" };
+  assert.equal(validateGateway({ ...gw, overrides: { alias: { input: ["text"] } } }), null);
+  assert.equal(validateGateway({ ...gw, overrides: { alias: { input: ["text", "image"] } } }), null);
+  for (const input of [null, "image", [], ["image"], ["text", "audio"], ["text", "text"], ["text", "image", "image"]]) {
+    const overrides = { alias: { input } } as unknown as Parameters<typeof validateGateway>[0]["overrides"];
+    assert.match(validateGateway({ ...gw, overrides }) ?? "", /input.*alias/);
+  }
 });
 
 test("validateGateway: accepts supported price presets and rejects unknown ones", () => {

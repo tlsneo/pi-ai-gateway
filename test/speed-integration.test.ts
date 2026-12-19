@@ -10,7 +10,7 @@ import aiGatewayExtension, { configPath, loadConfig, saveConfig } from "../exten
 // Optional host-level integration: no Pi dependency is needed for the ordinary unit tests.
 const piPackage = process.env.PI_TEST_PACKAGE_DIR;
 
-test("Speed/routing integration: real Pi session switches APIs and tiers on the next request without reselecting", {
+test("Speed/routing integration: real Pi session switches APIs, tiers and Vision without reselecting", {
   skip: piPackage ? false : "Set PI_TEST_PACKAGE_DIR to an installed pi-coding-agent package to run real HTTP tests",
   timeout: 30_000,
 }, async (t) => {
@@ -93,9 +93,11 @@ test("Speed/routing integration: real Pi session switches APIs and tiers on the 
   const notices: string[] = [];
   const statuses = new Map<string, string>();
   let routing = "Keep";
+  let modelInput = "Keep";
   await session.bindExtensions({ mode: "tui", uiContext: {
     async input() { return ""; },
     async select(title: string, choices: string[]) {
+      if (title.startsWith("Model input")) return modelInput;
       return title.startsWith("API routing:") ? choices.find((s) => s.startsWith(routing)) : "Keep";
     },
     notify(message: string) { notices.push(message); },
@@ -107,6 +109,7 @@ test("Speed/routing integration: real Pi session switches APIs and tiers on the 
   await session.setModel(runtime.getModel("gw", "gpt-5.5"));
   session.setThinkingLevel("high");
   assert.equal(statuses.has("ai-gateway-speed"), false);
+  const piUserAgent = /^pi(?:\/\S+)? \(/;
   for (const mode of ["ultrafast", "fast", "off", "ultrafast", "remove"] as const) {
     await session.prompt(mode === "remove" ? "/ai-gateway speed remove gpt-5.5" : `/ai-gateway speed add gpt-5.5 ${mode}`);
     assert.equal(statuses.get("ai-gateway-speed"), mode === "fast" ? "⚡ Fast" : mode === "ultrafast" ? "⚡⚡ Ultrafast" : undefined);
@@ -119,7 +122,7 @@ test("Speed/routing integration: real Pi session switches APIs and tiers on the 
     assert.equal(request.body.service_tier, mode === "ultrafast" ? "ultrafast" : mode === "fast" ? "priority" : undefined);
     assert.equal(request.headers["openai-service-tier"], mode === "ultrafast" ? "ultrafast" : undefined);
     assert.equal(request.headers["x-gateway"], "preserved");
-    assert.match(String(request.headers["user-agent"]), /^pi \(/);
+    assert.match(String(request.headers["user-agent"]), piUserAgent);
     assert.equal(request.body.user, "hook-preserved");
     assert.equal(session.model.id, "gpt-5.5");
     assert.equal(session.model.contextWindow, 272000);
@@ -149,7 +152,7 @@ test("Speed/routing integration: real Pi session switches APIs and tiers on the 
   assert.equal(requests.at(-1)!.body.service_tier, "priority");
   assert.equal(requests.at(-1)!.headers["openai-service-tier"], undefined);
   assert.equal(statuses.get("ai-gateway-speed"), "⚡ Fast");
-  assert.match(String(requests.at(-1)!.headers["user-agent"]), /^pi \(/);
+  assert.match(String(requests.at(-1)!.headers["user-agent"]), piUserAgent);
 
   // Only this model changes protocol; the selected model and thinking stay intact.
   session.setThinkingLevel("high");
@@ -171,7 +174,7 @@ test("Speed/routing integration: real Pi session switches APIs and tiers on the 
     assert.equal(request.url, responses ? "/v1/responses" : "/v1/chat/completions");
     assert.equal(request.body.service_tier, responses ? "ultrafast" : undefined);
     assert.equal(request.headers["openai-service-tier"], responses ? "ultrafast" : undefined);
-    assert.match(String(request.headers["user-agent"]), /^pi \(/);
+    assert.match(String(request.headers["user-agent"]), piUserAgent);
     assert.equal(request.headers["x-gateway"], "preserved");
     assert.equal(request.body.user, "hook-preserved");
     assert.equal(session.model.contextWindow, 272000);
@@ -184,6 +187,16 @@ test("Speed/routing integration: real Pi session switches APIs and tiers on the 
   await session.prompt("Reply OK");
   assert.equal(requests.at(-1)!.url, "/v1/chat/completions");
   assert.equal(requests.at(-1)!.body.service_tier, undefined);
+
+  assert.deepEqual(session.model.input, ["text"]);
+  modelInput = "Text + image (Vision)";
+  await session.prompt("/ai-gateway overrides add gpt-other");
+  assert.deepEqual(session.model.input, ["text", "image"]);
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+  await session.prompt("Describe the image", { images: [{ type: "image", mimeType: "image/png", data: png }] });
+  const messages = requests.at(-1)!.body.messages as { content: { type: string; image_url?: { url: string } }[] }[];
+  const image = messages.at(-1)!.content.find((part) => part.type === "image_url");
+  assert.equal(image?.image_url?.url, `data:image/png;base64,${png}`);
   assert.equal(requestsFromHooks, requests.length);
   assert.equal(responsesFromHooks, requests.length);
   assert.ok(streamEvents >= requests.length);

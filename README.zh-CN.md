@@ -42,7 +42,7 @@ pi install ./pi-ai-gateway
 - `Add gateway` — 添加 OpenAI 兼容网关
 - `Fetch models/prices` — 不重启 Pi，刷新模型列表和价格
 - `Prices` — 选择价格回退预设或设置手动价格
-- `Overrides` — 选择逐模型 API 路由，调整上下文、最大输出、思考支持等模型元数据
+- `Overrides` — 按模型设置 API 路由、上下文、最大输出、思考支持和图片输入（Vision）
 - `Speed` — 按模型请求 Off / Fast / Ultrafast，与 Overrides 独立
 
 大多数情况下直接用菜单即可。下面的子命令保留给脚本或快速操作。
@@ -103,7 +103,7 @@ overrides[modelId].api > 网关 api > apiRouting: "auto"（canonical 目录）> 
       "baseUrl": "https://your-gateway.example.com/v1",
       "apiKey": "sk-xxx",
       "overrides": {
-        "gpt-5.6-sol": { "api": "openai-responses", "contextWindow": 272000 },
+        "gpt-5.6-sol": { "api": "openai-responses", "contextWindow": 272000, "input": ["text", "image"] },
         "gpt-5.6-terra": { "contextWindow": 272000, "maxTokens": 64000 },
         "hy3-preview": { "reasoning": true }
       }
@@ -112,7 +112,11 @@ overrides[modelId].api > 网关 api > apiRouting: "auto"（canonical 目录）> 
 }
 ```
 
-支持覆盖的字段：`api` / `contextWindow` / `maxTokens` / `reasoning` / `thinkingLevelMap` / `cost` / `compat` / `name`。`GatewayConfig.overrides[modelId].api` 可选，以精确模型 ID 为键，仅允许 `"openai-completions"`（`/v1/chat/completions`）或 `"openai-responses"`（`/v1/responses`）。省略时跟随网关路由，设置时优先于网关 `api`。显式 API 选择始终保留，即使与目录默认值相同也不去重删除。手动 `cost` 覆盖拥有最高优先级。只覆盖列出的模型，其余模型沿用网关路由和默认元数据。设置 `contextWindow` 后 Pi 会在接近上限时自动压缩，请求不会超限。
+支持覆盖的字段：`api` / `input` / `contextWindow` / `maxTokens` / `reasoning` / `thinkingLevelMap` / `cost` / `compat` / `name`。
+
+`input` 设置模型可接收的输入：`["text"]` 仅允许文本，`["text", "image"]` 允许文本和图片（Vision）。省略时沿用 Pi 内置目录的声明，目录未声明时默认仅文本。请仅在网关和模型都支持图片输入时开启 Vision。
+
+`GatewayConfig.overrides[modelId].api` 可选，以精确模型 ID 为键，仅允许 `"openai-completions"`（`/v1/chat/completions`）或 `"openai-responses"`（`/v1/responses`）。省略时跟随网关路由，设置时优先于网关 `api`。显式 API 选择始终保留，即使与目录默认值相同也不去重删除。手动 `cost` 覆盖拥有最高优先级。只覆盖列出的模型，其余模型沿用网关路由和默认元数据。设置 `contextWindow` 后 Pi 会在接近上限时自动压缩，请求不会超限。
 
 ### speed：按模型请求服务档位（可选）
 
@@ -206,7 +210,8 @@ Fast 和 Ultrafast 接受 `gpt-` 聊天模型 ID，排除 `gpt-oss` 及 image �
   → 最大输出？回车保留
   → 思考支持？保留 / true / false
   → 开启思考时，扩展档位？保留 / 禁用 xhigh、max / 仅 xhigh / 仅 max / 两者都启用
-  → 保存并自动重新注册，下一次请求使用新路由
+  → 模型输入？Keep（保留）/ Text only（仅文本）/ Text + image (Vision)（文本和图片）
+  → 保存并自动重新注册，下一次请求使用新设置
 ```
 
 API routing 选项含义：
@@ -222,7 +227,7 @@ API routing 选项含义：
 
 扩展档位选择会写入 `thinkingLevelMap`，保留原有低档位限制和已有的 API 映射值。只启用网关和模型确实支持的档位，插件不会检测后端能力。保存后若需改变本次会话的强度，可用 Pi 的 `/thinking` 或 Shift+Tab 切换。
 
-也可以一次性给参数，跳过对应的数值提问。非 UI 旧命令参数保持不变，不新增 API 路由参数；无 UI 时可按上述手动 JSON 路径设置模型 `api`，再运行 `/ai-gateway fetch` 或重启 Pi：
+也可以一次性给参数，跳过对应的数值提问。无 UI 时可按上述 JSON 示例设置模型的 `api` 和 `input`，再运行 `/ai-gateway fetch` 或重启 Pi：
 
 ```
 /ai-gateway overrides add gpt-5.6-sol 272000
@@ -294,7 +299,7 @@ npm test        # 单元测试和模拟菜单测试；默认跳过可选的 Pi �
 PI_TEST_PACKAGE_DIR=/path/to/node_modules/@earendil-works/pi-coding-agent npm test
 ```
 
-集成测试使用 Pi 1.3.0 SDK，检查档位参数、请求头清理、请求钩子，以及当前模型设置的即时更新。
+集成测试使用 Pi SDK 和本地模拟网关，检查档位参数、请求头清理、请求钩子、图片发送，以及当前模型设置的即时更新。
 
 ## 故障排查
 

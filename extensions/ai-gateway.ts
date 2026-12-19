@@ -206,6 +206,9 @@ export function validateGateway(gw: GatewayConfig): string | null {
       if (override.api !== undefined && override.api !== DEFAULT_API && override.api !== OPENAI_RESPONSES_API) {
         return `Override api for "${id}" must be openai-completions or openai-responses (omit to follow gateway).`;
       }
+      if (override.input !== undefined && !isModelInput(override.input)) {
+        return `Override input for "${id}" must be ["text"] or ["text", "image"].`;
+      }
     }
   }
   return null;
@@ -355,14 +358,18 @@ export function metaCompleteness(m: ModelMeta): number {
   return score;
 }
 
+function isModelInput(input: unknown): input is ModelMeta["input"] {
+  return Array.isArray(input) && input.includes("text") &&
+    (input.length === 1 || (input.length === 2 && input.includes("image")));
+}
+
 function toMeta(m: Record<string, unknown>): ModelMeta {
   const cost = m.cost as Partial<ModelMeta["cost"]> | undefined;
-  const input = m.input as ModelMeta["input"] | undefined;
   return {
     name: typeof m.name === "string" ? m.name : undefined,
     reasoning: m.reasoning === true,
     thinkingLevelMap: m.thinkingLevelMap as ModelMeta["thinkingLevelMap"] | undefined,
-    input: Array.isArray(input) && input.length > 0 ? input : DEFAULT_META.input,
+    input: isModelInput(m.input) ? m.input : DEFAULT_META.input,
     cost: normalizeCost(cost) ?? ZERO_COST,
     contextWindow: typeof m.contextWindow === "number" ? m.contextWindow : DEFAULT_CONTEXT_WINDOW,
     maxTokens: typeof m.maxTokens === "number" ? m.maxTokens : DEFAULT_MAX_TOKENS,
@@ -1392,14 +1399,25 @@ async function overridesAdd(
       };
     }
   }
+
+  let input: ModelMeta["input"] | undefined;
+  if (ctx.hasUI) {
+    const current = isModelInput(base.input) ? base.input.join(" + ") : "invalid";
+    const choice = await ui.select(`Model input (current: ${current})`, ["Keep", "Text only", "Text + image (Vision)"]);
+    if (choice === undefined) return;
+    if (choice === "Text only") input = ["text"];
+    if (choice === "Text + image (Vision)") input = ["text", "image"];
+  }
+
   currentOv[modelId] = Object.keys(ov).length > 0
     ? stripRedundant({ [modelId]: { ...existingOverride, ...ov } }, catalog)[modelId] ?? {}
     : { ...existingOverride };
   if (api === undefined) delete currentOv[modelId].api;
   else currentOv[modelId].api = api;
+  if (input) currentOv[modelId].input = input;
   if (Object.keys(currentOv[modelId]).length === 0) delete currentOv[modelId];
 
-  const changed = api !== existingOverride.api || Object.keys(ov).length > 0;
+  const changed = api !== existingOverride.api || input !== undefined || Object.keys(ov).length > 0;
   if (!changed) {
     ui.notify("No changes", "info");
     return;
@@ -1439,7 +1457,7 @@ function stripRedundant(
       if (key === "name" && ov.name !== undefined && ov.name !== base.name) diff.name = ov.name;
       else if (key === "reasoning" && ov.reasoning !== undefined && ov.reasoning !== base.reasoning) diff.reasoning = ov.reasoning;
       else if (key === "thinkingLevelMap" && ov.thinkingLevelMap !== undefined && ov.thinkingLevelMap !== base.thinkingLevelMap) diff.thinkingLevelMap = ov.thinkingLevelMap;
-      else if (key === "input" && ov.input !== undefined && ov.input !== base.input) diff.input = ov.input;
+      else if (key === "input" && ov.input !== undefined) diff.input = ov.input;
       else if (key === "contextWindow" && ov.contextWindow !== undefined && ov.contextWindow !== base.contextWindow) diff.contextWindow = ov.contextWindow;
       else if (key === "maxTokens" && ov.maxTokens !== undefined && ov.maxTokens !== base.maxTokens) diff.maxTokens = ov.maxTokens;
       else if (key === "compat" && ov.compat !== undefined && ov.compat !== base.compat) diff.compat = ov.compat;
