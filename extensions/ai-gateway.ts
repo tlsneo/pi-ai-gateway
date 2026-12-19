@@ -1303,10 +1303,14 @@ async function overridesAdd(
   const argCtx = toPositiveInt(args[1] ?? "");
   const argMax = toPositiveInt(args[2] ?? "");
 
-  if (!modelId) {
-    modelId = (await ui.input("Model ID (e.g. gpt-5.6-sol)")) ?? undefined;
-    if (!modelId) return;
+  if (!modelId && ctx.hasUI) {
+    const cached = loadCache()[gw.name];
+    const ids = Array.isArray(cached) ? cached.filter((id) => typeof id === "string" && id.trim()) : [];
+    const manual = "Enter model ID manually";
+    const choice = ids.length ? await ui.select(`Select model for ${gw.name}`, [...ids, manual]) : manual;
+    modelId = choice === manual ? await ui.input("Model ID (e.g. gpt-5.6-sol)") : choice;
   }
+  if (!modelId) return;
   modelId = modelId.trim();
   if (!modelId) {
     ui.notify("A non-empty model ID is required.", "warning");

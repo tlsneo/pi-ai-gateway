@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
-  configPath, gatewayCommand, loadConfig, registerGateway, resolveModelApi, saveConfig, validateGateway,
+  configPath, gatewayCommand, loadConfig, registerGateway, resolveModelApi, saveCache, saveConfig, validateGateway,
   type GatewayConfig,
 } from "../extensions/ai-gateway.ts";
 import type { ProviderConfig } from "@earendil-works/pi-coding-agent";
@@ -79,9 +79,11 @@ test("model API: exact model override beats gateway and auto, absent overrides r
 test("model input TUI: enables Vision for one model, keeps it across edits and restores text only", async (t) => {
   const original = { ...gateway.overrides!["gpt-alias"], maxTokens: 16384 };
   const f = fixture(t, [{ ...gateway, overrides: { "gpt-alias": original } }]);
-  f.answers.push("Keep", "", "", "Keep", "Keep", "Text + image");
-  await gatewayCommand(f.pi, "overrides add gpt-alias", f.ctx);
-  assert.match(f.prompts.at(-1)!.title, /current: text\)/);
+  saveCache({ gw: ["gpt-other", "gpt-alias"], second: ["another-model"] });
+  f.answers.push("Overrides", "Add override", "gpt-alias", "Keep", "", "", "Keep", "Keep", "Text + image");
+  await gatewayCommand(f.pi, "", f.ctx);
+  assert.deepEqual(f.prompts[2].choices, ["gpt-other", "gpt-alias", "Enter model ID manually"]);
+  assert.match(f.prompts.at(-2)!.title, /current: text\)/);
   const saved = loadConfig().gateways[0];
   assert.equal(validateGateway(saved), null);
   assert.deepEqual(saved.overrides!["gpt-alias"], { ...original, input: ["text", "image"] });
@@ -97,6 +99,20 @@ test("model input TUI: enables Vision for one model, keeps it across edits and r
   assert.deepEqual(loadConfig().gateways[0].overrides!["gpt-alias"].input, ["text"]);
   const model = f.registrations.at(-1)!.config.models![0];
   assert.deepEqual("input" in model && model.input, ["text"]);
+});
+
+test("override model picker: Esc cancels and manual entry still accepts undiscovered models", async (t) => {
+  const f = fixture(t);
+  saveCache({ gw: ["gpt-alias"] });
+  f.answers.push(undefined);
+  await gatewayCommand(f.pi, "overrides add", f.ctx);
+  assert.equal(f.prompts.length, 1);
+  assert.deepEqual(loadConfig().gateways, [gateway]);
+  assert.equal(f.registrations.length, 0);
+
+  f.answers.push("Enter model ID manually", "gpt-new", "Keep", "", "", "Keep", "Text + image");
+  await gatewayCommand(f.pi, "overrides add", f.ctx);
+  assert.deepEqual(loadConfig().gateways[0].overrides!["gpt-new"].input, ["text", "image"]);
 });
 
 test("model API TUI: API-only change saves, re-registers and preserves metadata, Speed and gateway", async (t) => {

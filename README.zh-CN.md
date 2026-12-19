@@ -203,7 +203,8 @@ Fast 和 Ultrafast 接受 `gpt-` 聊天模型 ID，排除 `gpt-oss` 及 image �
 
 ```
 /ai-gateway → Overrides → Add override（或 /ai-gateway overrides add）
-  → 手动输入精确模型 ID（如 gpt-5.6-sol）
+  → 从当前网关的缓存列表选择模型，或选 Enter model ID manually 手动输入
+    （列表为空时直接输入模型 ID）
   → API routing？Keep / Auto (follow gateway) /
       Chat Completions (/v1/chat/completions) / Responses (/v1/responses)
   → 上下文窗口？回车保留当前档案值，输入 272000 则改为 27.2 万

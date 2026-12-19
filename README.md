@@ -203,7 +203,8 @@ The interactive `/ai-gateway` menu is the default UI. These direct commands are 
 
 ```
 /ai-gateway → Overrides → Add override (or /ai-gateway overrides add)
-  → manually enter the exact model ID (e.g. gpt-5.6-sol)
+  → select a model from the gateway's cached list or choose Enter model ID manually
+    (if the list is empty, enter the ID directly)
   → API routing? Keep / Auto (follow gateway) /
       Chat Completions (/v1/chat/completions) / Responses (/v1/responses)
   → context window? press Enter to keep the current catalog value, or enter 272000
