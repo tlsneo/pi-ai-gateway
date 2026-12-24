@@ -37,13 +37,14 @@ Run the TUI menu:
 /ai-gateway
 ```
 
-First choose `Add gateway`, then `Fetch models/prices`. Select a model in `/model` without restarting Pi. Older caches with model IDs still work; fetch once after upgrading to cache prices as well.
+First choose `Add gateway`. For classifiers, go straight to `Classifier`. For chat, choose `Fetch models/prices`, then select a model in `/model` without restarting Pi. Older caches with model IDs still work; fetch once after upgrading to cache prices as well.
 
 - `Add gateway` — save the gateway configuration only
 - `Fetch models/prices` — refresh and cache models and prices on demand
 - `Prices` — choose a fallback preset or set manual prices
 - `Overrides` — set API routing, context window, max output tokens, thinking support, and image input (Vision) per model
 - `Speed` — request Off / Fast / Ultrafast per model, independently of Overrides
+- `Classifier` — add, edit, list, test, or remove System One and OpenAI Decisions classifiers (Pi 1.11+)
 
 Most users should use the menu. The subcommands below remain for scripting or quick one-off changes.
 
@@ -78,8 +79,9 @@ The menu writes `~/.pi/agent/ai-gateway.json` for you. You can also create it ma
 | `pricePreset` | ❌ | Missing-price fallback: `"models-dev"` or `"basellm"`; omitted means gateway prices only |
 | `overrides` | ❌ | Per-model API routing, metadata, and manual price overrides (see below) |
 | `speed` | ❌ | Per-model `"off"`, `"fast"`, or `"ultrafast"` requests, separate from `overrides` (see below) |
+| `classifiers` | ❌ | Native classification API, context window, and input types by model ID |
 
-Protocol precedence:
+Chat protocol precedence:
 
 ```text
 overrides[modelId].api > gateway api > apiRouting: "auto" (canonical catalog) > openai-completions
@@ -87,9 +89,29 @@ overrides[modelId].api > gateway api > apiRouting: "auto" (canonical catalog) > 
 
 Automatic routing uses Pi's bundled `openai.json`, not a `gpt-` name prefix, so `gpt-oss-*` and unregistered gateway aliases stay on Chat Completions unless explicitly routed otherwise. Regular API-key gateways use `openai-responses`, not `openai-codex-responses`. If the gateway does not support `/v1/responses`, set `"api": "openai-completions"` on the model, or on the gateway for models without a model API override. Routing does not probe backend support or automatically fall back to another protocol; a configured API does not guarantee that the gateway supports it.
 
-Run `/ai-gateway fetch <name>` after adding a gateway manually, changing the endpoint or key, or clearing the cache. For edits to existing model overrides, `/reload` is enough.
+For chat, run `/ai-gateway fetch <name>` after adding a gateway manually, changing the endpoint or key, or clearing the cache. For edits to existing model overrides, `/reload` is enough.
 
 > Key security: the config file lives outside the repo and is chmod 600 automatically. Only `ai-gateway.example.json` (placeholders, zero secrets) is committed. Never commit the real config file.
+
+### classifiers: native classification models (optional, Pi 1.11+)
+
+Open `/ai-gateway` → `Classifier` → `Add classifier`. Pick a cached model or enter any model ID. For `gpt-6-luna`, choose `OpenAI Decisions (/v1/decisions)`, then confirm the context window and input types. Alternatively, add this field to a gateway object and run `/reload`:
+
+```json
+{
+  "classifiers": {
+    "jev-latest": { "api": "typesafe-system-one", "contextWindow": 64000 },
+    "gpt-6-luna": { "api": "openai-decisions", "contextWindow": 922000, "input": ["text"] }
+  }
+}
+```
+
+- `typesafe-system-one` uses `POST /v1/systemone`; `openai-decisions` uses `POST /v1/decisions`. Both reuse the gateway URL, key and headers. A listing in `/v1/models` does not guarantee the gateway supports that endpoint.
+- Input defaults to text only. Choose `Text + image (Vision)` (`["text", "image"]`) if supported. The menu suggests the existing window or the matching Pi classifier's window. Omitting `contextWindow` in JSON defaults to 128000.
+- No chat discovery is required. Startup and edits are offline, and refreshes preserve classifiers. A chat model can share the same ID. Classifiers are not chat options in `/model` and do not inherit chat overrides, speed tiers, or prices.
+- `Test classifier` asks for confirmation, then sends one fixed sample ticket about an HTTP 502, not session content. It shows the choice, confidence, probabilities, latency and token usage when reported. Local classifier price estimates are zero; the gateway may still bill requests. `Test gateway` only checks model discovery.
+
+Other extensions can look up `ctx.modelRegistry.findOfType("classifier", "newapi", "gpt-6-luna")` and call `ctx.modelRegistry.classify(model, { state, questions })`. Substitute the gateway name and check `stopReason === "stop"` before reading `answers`.
 
 ### overrides: per-model API routing and metadata overrides (optional)
 
@@ -136,7 +158,7 @@ The current model's registered tier appears as `⚡ Fast` or `⚡⚡ Ultrafast` 
 
 ### Price resolution and presets
 
-Prices are resolved independently for every gateway model:
+Prices are resolved independently for every chat model:
 
 ```text
 manual model cost > gateway /api/pricing > selected fallback preset > $0
@@ -182,6 +204,7 @@ The interactive `/ai-gateway` menu is the default UI. These direct commands are 
                           Interactively set an override (current catalog value shown as default)
 /ai-gateway overrides remove <modelID>
                           Remove an override for a model
+/ai-gateway classifier    Open the Classifier menu (list saved classifiers without UI)
 /ai-gateway speed         Open the Speed menu (list saved settings without UI)
 /ai-gateway speed list    List saved speed requests, not backend-confirmed tiers
 /ai-gateway speed add [modelID] [off|fast|ultrafast]
@@ -273,17 +296,17 @@ Register locally on startup, reload, settings changes, and after a fetch:
   9. Filter out image/embedding/audio/tts/rerank models
   10. Check speed against each model's final API; apply compatible settings as native samplingParams and model headers
       Incompatible settings stay saved, but add no speed tier/header
-  11. Register as provider: newapi/gpt-5.6-sol
+  11. Register cached chat models and configured classifiers together as one provider
 ```
 
 ### Config file vs cache file
 
 | | `~/.pi/agent/ai-gateway.json` | `~/.pi/agent/ai-gateway-cache.json` |
 |---|---|---|
-| Content | Gateway URL, key, overrides, speed settings | Last fetched model IDs and prices |
+| Content | Gateway URL, key, overrides, speed settings, classifiers | Last fetched model IDs and prices |
 | Written by | You (or the `/ai-gateway` commands) | Manual fetch; removing or replacing a gateway clears its entry |
 | Lifetime | Permanent (this is the config) | No expiration; fetch again after deleting it |
-| Purpose | Settings for registration | Registration at startup and reload; gateways without cached models are skipped |
+| Purpose | Settings for registration | Chat model registration at startup and reload; classifiers work without a cache |
 
 Overrides and speed settings **must** live in the config file — the cache is rewritten on every model fetch and would wipe them.
 
@@ -303,7 +326,7 @@ To also verify real HTTP requests against a local mock gateway (no paid API call
 PI_TEST_PACKAGE_DIR=/path/to/node_modules/@earendil-works/pi-coding-agent npm test
 ```
 
-The integration test uses Pi's SDK and a local mock gateway to check tier parameters, header cleanup, request hooks, image transmission, and immediate updates to the selected model.
+Integration tests use the Pi 1.11+ SDK and a local mock gateway to check both classifier protocols, tier parameters, header cleanup, request hooks, image transmission, and immediate updates to the selected model.
 
 ## Troubleshooting
 

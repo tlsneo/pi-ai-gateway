@@ -9,6 +9,10 @@
       "speed": {
         "gpt-5.6-sol": "fast"
       },
+      "classifiers": {
+        "jev-latest": { "api": "typesafe-system-one", "contextWindow": 64000 },
+        "gpt-6-luna": { "api": "openai-decisions", "contextWindow": 922000, "input": ["text"] }
+      },
       "overrides": {
         "gpt-5.6-sol": { "api": "openai-responses", "contextWindow": 272000, "input": ["text", "image"] }
       }

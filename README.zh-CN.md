@@ -37,13 +37,14 @@ pi install ./pi-ai-gateway
 /ai-gateway
 ```
 
-首次使用先选 `Add gateway` 保存网关，再选 `Fetch models/prices` 拉取模型和价格。之后在 `/model` 中选择模型，无需重启。旧版缓存中的模型 ID 仍可用，升级后请手动刷新一次以缓存价格。
+首次使用先选 `Add gateway` 保存网关。只用分类模型可直接进入 `Classifier`；使用聊天模型再选 `Fetch models/prices` 拉取模型和价格。之后在 `/model` 中选择模型，无需重启。旧版缓存中的模型 ID 仍可用，升级后请手动刷新一次以缓存价格。
 
 - `Add gateway` — 仅保存网关配置
 - `Fetch models/prices` — 手动刷新并缓存模型和价格
 - `Prices` — 选择价格回退预设或设置手动价格
 - `Overrides` — 按模型设置 API 路由、上下文、最大输出、思考支持和图片输入（Vision）
 - `Speed` — 按模型请求 Off / Fast / Ultrafast，与 Overrides 独立
+- `Classifier` — 添加、编辑、列出、测试和删除 System One 或 OpenAI Decisions 分类模型（Pi 1.11+）
 
 大多数情况下直接用菜单即可。下面的子命令保留给脚本或快速操作。
 
@@ -78,8 +79,9 @@ pi install ./pi-ai-gateway
 | `pricePreset` | ❌ | 缺失价格回退：`"models-dev"` 或 `"basellm"`；省略时只采用网关价格 |
 | `overrides` | ❌ | 按模型覆盖 API 路由、元数据及手动价格（见下） |
 | `speed` | ❌ | 按模型请求 `"off"`、`"fast"` 或 `"ultrafast"`，与 `overrides` 分开存储（见下） |
+| `classifiers` | ❌ | 按模型 ID 配置 Pi 原生分类协议、上下文和输入类型 |
 
-协议选择优先级：
+聊天协议选择优先级：
 
 ```text
 overrides[modelId].api > 网关 api > apiRouting: "auto"（canonical 目录）> openai-completions
@@ -87,9 +89,29 @@ overrides[modelId].api > 网关 api > apiRouting: "auto"（canonical 目录）> 
 
 自动路由依据是 Pi 自带的 `openai.json`，不是 `gpt-` 前缀，因此 `gpt-oss-*` 和未登记的网关别名在未显式指定协议时仍走 Chat Completions。普通 API Key 网关使用的是 `openai-responses`，不是 `openai-codex-responses`。网关如果不支持 `/v1/responses`，可在模型上显式设置 `"api": "openai-completions"`，或在网关上设置以影响未设模型 API 覆盖的模型。路由不会探测后端支持情况，也不会自动回退到另一协议；配置某种 API 不代表真实网关支持它。
 
-手动添加网关、更换地址或密钥、清空缓存后，请运行 `/ai-gateway fetch <网关名>`。仅修改已有模型的覆盖设置时，`/reload` 即可。
+聊天模型：手动添加网关、更换地址或密钥、清空缓存后，请运行 `/ai-gateway fetch <网关名>`。仅修改已有模型的覆盖设置时，`/reload` 即可。
 
 > 密钥安全：配置文件在仓库外，权限自动设为 600。仓库里只有 `ai-gateway.example.json`（占位符，零密钥），请勿提交真实配置文件。
+
+### classifiers：原生分类模型（可选，Pi 1.11+）
+
+打开 `/ai-gateway` → `Classifier` → `Add classifier`，从网关缓存选择模型或手动输入 ID。以 `gpt-6-luna` 为例，选择 `OpenAI Decisions (/v1/decisions)`，确认上下文窗口和输入类型即可。也可在网关对象内手写以下字段，再执行 `/reload`：
+
+```json
+{
+  "classifiers": {
+    "jev-latest": { "api": "typesafe-system-one", "contextWindow": 64000 },
+    "gpt-6-luna": { "api": "openai-decisions", "contextWindow": 922000, "input": ["text"] }
+  }
+}
+```
+
+- `typesafe-system-one` 调用 `POST /v1/systemone`，`openai-decisions` 调用 `POST /v1/decisions`。两者复用网关地址、密钥和请求头。网关须支持对应协议，模型出现在 `/v1/models` 不代表支持分类。
+- 默认仅文本；网关支持时可选 `Text + image (Vision)`（`["text", "image"]`）。菜单优先使用已有值或 Pi 对应分类模型的上下文窗口；手写 JSON 省略 `contextWindow` 时为 128000。
+- 无需拉取聊天模型。启动和修改配置都不发请求，刷新不会覆盖分类设置。同名聊天模型可以共存；分类模型不继承聊天的 Overrides、Speed 或价格，也不作为聊天选项出现在 `/model` 中。
+- `Test classifier` 确认后会发送一次固定的 HTTP 502 示例工单，不发送会话内容。显示分类、置信度、各选项概率、耗时和上游返回的 token 用量（若有）。本地分类价格按零注册，不代表请求免费。`Test gateway` 仅检查模型列表，不能验证分类协议。
+
+其他扩展可用 `ctx.modelRegistry.findOfType("classifier", "newapi", "gpt-6-luna")` 查找模型，再调用 `ctx.modelRegistry.classify(model, { state, questions })`。请使用实际网关名，并在读取 `answers` 前检查 `stopReason === "stop"`。
 
 ### overrides：按模型覆盖 API 路由和元数据（可选）
 
@@ -136,7 +158,7 @@ Fast 和 Ultrafast 接受 `gpt-` 聊天模型 ID，排除 `gpt-oss` 及 image �
 
 ### 价格优先级与预设
 
-每个网关模型独立按以下顺序决定价格：
+每个聊天模型独立按以下顺序决定价格：
 
 ```text
 手动模型价格 > 网关 /api/pricing > 已选择的回退预设 > $0
@@ -182,6 +204,7 @@ Fast 和 Ultrafast 接受 `gpt-` 聊天模型 ID，排除 `gpt-oss` 及 image �
                           交互设置单模型覆盖（自动带出当前档案值作默认）
 /ai-gateway overrides remove <模型ID>
                           移除某个模型的覆盖
+/ai-gateway classifier    打开分类模型菜单（非 UI 模式下列出已保存设置）
 /ai-gateway speed         打开 Speed 菜单（非 UI 模式下列出已保存设置）
 /ai-gateway speed list    列出已保存的速度请求，不代表后端已确认档位
 /ai-gateway speed add [模型ID] [off|fast|ultrafast]
@@ -273,17 +296,17 @@ API routing 选项含义：
   9. 自动过滤 image/embedding/audio/tts/rerank 类模型
   10. 按逐模型最终 API 校验 speed，兼容时生成原生 samplingParams 和模型请求头
       不兼容的设置仍保留，但不附加速度 tier/header
-  11. 注册为 provider：newapi/gpt-5.6-sol
+  11. 将缓存的聊天模型与配置的分类模型一起注册为一个 provider
 ```
 
 ### 配置文件 vs 缓存文件
 
 | | `~/.pi/agent/ai-gateway.json` | `~/.pi/agent/ai-gateway-cache.json` |
 |---|---|---|
-| 内容 | 网关地址、密钥、覆盖设置、速度设置 | 上次手动拉取的模型 ID 和价格 |
+| 内容 | 网关地址、密钥、覆盖设置、速度设置、分类模型 | 上次手动拉取的模型 ID 和价格 |
 | 谁写的 | 你（或 `/ai-gateway` 命令） | 手动刷新时写入，删除或替换网关时清除对应缓存 |
 | 生命周期 | 永久（这是配置） | 不自动过期，删除后须手动拉取 |
-| 用途 | 启动和修改设置时读取 | 启动和重载时注册模型，无缓存时跳过该网关 |
+| 用途 | 启动和修改设置时读取 | 启动和重载时注册聊天模型；无缓存时仍注册配置的分类模型 |
 
 覆盖和速度设置**必须**在配置文件里——缓存每次拉模型都会被重写，放那里会被冲掉。
 
@@ -303,7 +326,7 @@ npm test        # 单元测试和模拟菜单测试；默认跳过可选的 Pi �
 PI_TEST_PACKAGE_DIR=/path/to/node_modules/@earendil-works/pi-coding-agent npm test
 ```
 
-集成测试使用 Pi SDK 和本地模拟网关，检查档位参数、请求头清理、请求钩子、图片发送，以及当前模型设置的即时更新。
+集成测试使用 Pi 1.11+ SDK 和本地模拟网关，检查两种分类协议、档位参数、请求头清理、请求钩子、图片发送，以及当前模型设置的即时更新。
 
 ## 故障排查
 

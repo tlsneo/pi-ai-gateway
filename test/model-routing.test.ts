@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import {
-  configPath, gatewayCommand, loadConfig, registerGateway, resolveModelApi, saveCache, saveConfig, validateGateway,
+import aiGatewayExtension, {
+  buildCatalogIndex, configPath, gatewayCommand, loadCache, loadConfig, registerGateway, resolveModelApi, saveCache, saveConfig, validateGateway,
   type GatewayConfig,
 } from "../extensions/ai-gateway.ts";
 import type { ProviderConfig } from "@earendil-works/pi-coding-agent";
@@ -34,13 +34,17 @@ function fixture(t: TestContext, gateways: GatewayConfig[] = [gateway]) {
   const prompts: Array<{ title: string; choices?: string[] }> = [];
   const notices: string[] = [];
   const registrations: Array<{ name: string; config: ProviderConfig }> = [];
+  const removed: string[] = [];
   const pi = {
+    registerCommand() {}, on() {},
     registerProvider(name: string, config: ProviderConfig) { registrations.push({ name, config }); },
-  } as Parameters<typeof gatewayCommand>[0];
+    unregisterProvider(name: string) { removed.push(name); },
+  } as unknown as Parameters<typeof gatewayCommand>[0];
   const ctx = {
     hasUI: true,
     ui: {
       async input(title: string) { prompts.push({ title }); return answers.shift(); },
+      async confirm() { return answers.shift() === "yes"; },
       async select(title: string, choices: string[]) {
         prompts.push({ title, choices });
         const answer = answers.shift();
@@ -49,8 +53,104 @@ function fixture(t: TestContext, gateways: GatewayConfig[] = [gateway]) {
       notify(message: string) { notices.push(message); }, setStatus() {},
     },
   } as unknown as Parameters<typeof gatewayCommand>[2];
-  return { pi, ctx, answers, prompts, notices, registrations };
+  return { pi, ctx, answers, prompts, notices, registrations, removed, dir };
 }
+
+test("classifiers: only explicit native protocols, trimmed IDs, valid windows and inputs are accepted", () => {
+  const valid = { api: "typesafe-system-one" } as const;
+  assert.equal(validateGateway({ ...gateway, classifiers: {
+    jev: valid, "gpt-6-luna": { api: "openai-decisions", contextWindow: 922000, input: ["text", "image"] },
+  } }), null);
+  for (const classifiers of [null, [], "x", { "": valid }, { " jev": valid }, { id: null }, { id: {} },
+    { id: { api: "openai-responses" } }, { id: { api: "constructor" } }, { id: { api: [valid.api] } },
+    ...[0, -1, 1.2, "64", null].map((contextWindow) => ({ id: { ...valid, contextWindow } })),
+    ...[[], ["image"], "text", ["text", "audio"]].map((input) => ({ id: { ...valid, input } })),
+  ]) {
+    assert.ok(validateGateway({ ...gateway, classifiers } as unknown as GatewayConfig), JSON.stringify(classifiers));
+  }
+});
+
+test("classifiers: chat and classifier metadata remain separate through startup and manual refresh", async (t) => {
+  const f = fixture(t, [{ ...gateway, classifiers: {
+    "gpt-alias": { api: "openai-decisions", contextWindow: 922000 },
+    jev: { api: "typesafe-system-one", input: ["text", "image"], contextWindow: 64000 },
+  } }]);
+  fs.writeFileSync(path.join(f.dir, "catalog.json"), JSON.stringify({ models: [
+    { type: "classifier", id: "same", input: ["text", "image"], contextWindow: 922000 },
+    { type: "chat", id: "same", input: ["text"], contextWindow: 272000 },
+  ] }));
+  assert.equal(buildCatalogIndex(f.dir).get("same")!.contextWindow, 272000);
+  await aiGatewayExtension(f.pi);
+  await gatewayCommand(f.pi, "fetch gw", f.ctx);
+  assert.deepEqual(loadCache(), { gw: ["gpt-alias", "gpt-other"] });
+  assert.equal(f.registrations.length, 2);
+  for (const { config } of f.registrations) {
+    assert.equal(config.models!.length, 4);
+    const [chat, , decisions, systemOne] = config.models!;
+    assert.equal(chat.id, decisions.id);
+    assert.equal("contextWindow" in chat && chat.contextWindow, 272000);
+    assert.deepEqual("samplingParams" in chat && chat.samplingParams, { service_tier: "priority" });
+    assert.deepEqual(decisions, {
+      type: "classifier", id: "gpt-alias", name: "gpt-alias", api: "openai-decisions",
+      input: ["text"], contextWindow: 922000, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    });
+    assert.equal(systemOne.type, "classifier");
+    assert.equal(systemOne.api, "typesafe-system-one");
+    assert.deepEqual(systemOne.input, ["text", "image"]);
+  }
+});
+
+test("classifier menu: add, edit, list and remove without changing chat settings or fetching", async (t) => {
+  const f = fixture(t);
+  const network = t.mock.method(globalThis, "fetch", async () => { throw new Error("offline"); });
+  f.answers.push("Classifier", "Add classifier", "gpt-alias", "OpenAI Decisions", "922000", "Text only");
+  await gatewayCommand(f.pi, "", f.ctx);
+  assert.deepEqual(f.prompts[2].choices, ["gpt-alias", "gpt-other", "Enter model ID manually"]);
+  assert.deepEqual(loadConfig().gateways[0], { ...gateway, classifiers: {
+    "gpt-alias": { api: "openai-decisions", contextWindow: 922000, input: ["text"] },
+  } });
+  f.answers.push("Edit", "gpt-alias", "TypeSafe", "64000", "Text + image");
+  await gatewayCommand(f.pi, "classifier", f.ctx);
+  assert.deepEqual(loadConfig().gateways[0].classifiers!["gpt-alias"], {
+    api: "typesafe-system-one", contextWindow: 64000, input: ["text", "image"],
+  });
+  f.answers.push("List");
+  await gatewayCommand(f.pi, "classifier", f.ctx);
+  assert.match(f.notices.at(-1)!, /gpt-alias: typesafe-system-one, 64000 tokens, text \+ image/);
+  f.answers.push("Remove", "gpt-alias", "yes");
+  await gatewayCommand(f.pi, "classifier", f.ctx);
+  assert.deepEqual(loadConfig().gateways, [gateway]);
+  assert.equal(f.registrations.at(-1)!.config.models!.length, 2);
+  assert.deepEqual(f.removed, []);
+  assert.equal(network.mock.callCount(), 0);
+});
+
+test("classifier-only gateway: manual ID, cancellation, offline restart and last removal without a cache", async (t) => {
+  const f = fixture(t);
+  saveCache({});
+  const network = t.mock.method(globalThis, "fetch", async () => { throw new Error("offline"); });
+  for (const inputs of [["jev", "TypeSafe", "0"], ["jev", "TypeSafe", "", undefined], [undefined]]) {
+    f.answers.push("Add", ...inputs);
+    await gatewayCommand(f.pi, "classifier", f.ctx);
+    assert.deepEqual(loadConfig().gateways, [gateway]);
+  }
+  f.answers.push("Add", " jev ", "TypeSafe", "64000", "Text only");
+  await gatewayCommand(f.pi, "classifier", f.ctx);
+  await aiGatewayExtension(f.pi);
+  assert.equal(network.mock.callCount(), 0);
+  await gatewayCommand(f.pi, "fetch gw", f.ctx);
+  assert.equal(f.registrations.length, 3);
+  for (const { config } of f.registrations) {
+    assert.deepEqual(config.models!.map((m) => [m.type, m.id]), [["classifier", "jev"]]);
+  }
+  f.answers.push("Remove", "jev", "no");
+  await gatewayCommand(f.pi, "classifier", f.ctx);
+  assert.ok(loadConfig().gateways[0].classifiers);
+  f.answers.push("Remove", "jev", "yes");
+  await gatewayCommand(f.pi, "classifier", f.ctx);
+  assert.deepEqual(f.removed, ["gw"]);
+  assert.deepEqual(loadConfig().gateways, [gateway]);
+});
 
 test("model API: validates overrides without accepting unknown protocols or malformed entries", () => {
   for (const api of [undefined, "openai-completions", "openai-responses"] as const) {

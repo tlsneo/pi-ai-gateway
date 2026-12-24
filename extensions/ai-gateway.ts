@@ -11,7 +11,7 @@
  *   - Per-gateway failure isolation + cache fallback, Pi startup never breaks
  *
  * Config: ~/.pi/agent/ai-gateway.json (see ai-gateway.example.json)
- * Commands: /ai-gateway menu|add|list|fetch|remove|test|overrides|speed|set-price
+ * Commands: /ai-gateway add|list|fetch|remove|test|overrides|speed|classifier|set-price
  */
 
 import fs from "node:fs";
@@ -54,6 +54,10 @@ const OPENAI_RESPONSES_API = "openai-responses";
 const OPENAI_CATALOG_FILENAME = "openai.json";
 const DEFAULT_API_ROUTING = "auto";
 const SPEED_LABELS = { off: "Off", fast: "Fast", ultrafast: "Ultrafast" } as const;
+const CLASSIFIER_APIS = {
+  "typesafe-system-one": "TypeSafe System One (/v1/systemone)",
+  "openai-decisions": "OpenAI Decisions (/v1/decisions)",
+} as const;
 const DEFAULT_CONTEXT_WINDOW = 128000;
 const DEFAULT_MAX_TOKENS = 16384;
 const PRICING_FETCH_TIMEOUT_MS = 5000;
@@ -90,6 +94,7 @@ const BUILTIN_PROVIDERS = new Set([
   "qwen-token-plan",
   "qwen-token-plan-cn",
   "together",
+  "typesafe",
   "vercel-ai-gateway",
   "xai",
   "xiaomi",
@@ -107,6 +112,12 @@ const BUILTIN_PROVIDERS = new Set([
 export type ApiRoutingMode = "auto";
 export type ModelSpeed = keyof typeof SPEED_LABELS;
 
+interface ClassifierConfig {
+  api: keyof typeof CLASSIFIER_APIS;
+  contextWindow?: number;
+  input?: ModelMeta["input"];
+}
+
 export interface GatewayConfig {
   name: string;
   baseUrl: string;
@@ -122,6 +133,8 @@ export interface GatewayConfig {
   overrides?: Record<string, Partial<ModelMeta>>;
   /** Exact model ids mapped to requested speed tiers, independent of metadata overrides. */
   speed?: Record<string, ModelSpeed>;
+  /** Native classifiers are explicit and independent of chat discovery and overrides. */
+  classifiers?: Record<string, ClassifierConfig>;
 }
 
 export interface GatewayFile {
@@ -193,6 +206,25 @@ export function validateGateway(gw: GatewayConfig): string | null {
       }
       const error = modelSpeedError(id, undefined, speed);
       if (error) return error;
+    }
+  }
+  if (gw.classifiers !== undefined) {
+    if (!gw.classifiers || typeof gw.classifiers !== "object" || Array.isArray(gw.classifiers)) {
+      return "classifiers must be an object keyed by model id";
+    }
+    for (const [id, model] of Object.entries(gw.classifiers)) {
+      if (!id.trim() || id !== id.trim() || !model || typeof model !== "object" || Array.isArray(model)) {
+        return "classifiers entries require a non-empty, trimmed model id and an object";
+      }
+      if (typeof model.api !== "string" || !Object.hasOwn(CLASSIFIER_APIS, model.api)) {
+        return `Classifier api for "${id}" must be typesafe-system-one or openai-decisions.`;
+      }
+      if (model.contextWindow !== undefined && (!Number.isSafeInteger(model.contextWindow) || model.contextWindow <= 0)) {
+        return `Classifier contextWindow for "${id}" must be a positive integer.`;
+      }
+      if (model.input !== undefined && !isModelInput(model.input)) {
+        return `Classifier input for "${id}" must be ["text"] or ["text", "image"].`;
+      }
     }
   }
   if (gw.overrides !== undefined) {
@@ -362,8 +394,8 @@ export function buildCatalogIndex(dataDir: string): Map<string, ModelMeta> {
 
   const indexEntry = (entry: unknown): void => {
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) return;
-    const id = (entry as { id?: unknown }).id;
-    if (typeof id !== "string") return;
+    const { id, type } = entry as { id?: unknown; type?: unknown };
+    if (typeof id !== "string" || (type !== undefined && type !== "chat")) return;
     const meta = toMeta(entry as Record<string, unknown>);
     const existing = index.get(id);
     if (!existing || metaCompleteness(meta) > metaCompleteness(existing)) {
@@ -645,6 +677,10 @@ export interface RegisterResult {
   error?: string;
 }
 
+function classifierCount(gw: GatewayConfig): number {
+  return Object.keys(gw.classifiers ?? {}).length;
+}
+
 /**
  * Register a gateway as a Pi provider. On failure, prefer the cached model list;
  * with no usable cache, return an error (caller decides whether to skip).
@@ -662,7 +698,7 @@ export async function registerGateway(
     ids = await fetchModelIds(gw);
   } catch (e) {
     const cached = cachedModels(cache[gw.name]);
-    if (cached.length) registerModels(pi, gw, catalog, cached, openAIResponsesModelIds);
+    if (cached.length || classifierCount(gw)) registerModels(pi, gw, catalog, cached, openAIResponsesModelIds);
     return {
       ok: cached.length > 0, gateway: gw.name, modelCount: cached.length, degraded: cached.length > 0,
       error: e instanceof Error ? e.message : String(e),
@@ -696,7 +732,7 @@ function registerModels(
   openAIResponsesModelIds: ReadonlySet<string>,
 ): void {
   const providerApi = (gw.api as ProviderConfig["api"]) ?? DEFAULT_API;
-  const models = snapshot.map(({ id, cost, pricePreset }) => {
+  const models: ProviderModelConfig[] = snapshot.map(({ id, cost, pricePreset }) => {
     const override = gw.overrides?.[id];
     const meta = applyOverrides(id, borrowMeta(catalog, id), gw.overrides);
     const modelApi = resolveModelApi(gw, id, openAIResponsesModelIds);
@@ -720,6 +756,16 @@ function registerModels(
     }
     return model;
   });
+
+  // Pi replaces the provider's entire model list, including other model types.
+  for (const [id, classifier] of Object.entries(gw.classifiers ?? {})) {
+    models.push({
+      type: "classifier", id, name: id, api: classifier.api,
+      input: classifier.input ?? ["text"],
+      contextWindow: classifier.contextWindow ?? DEFAULT_CONTEXT_WINDOW,
+      cost: ZERO_COST,
+    });
+  }
 
   const config: ProviderConfig = {
     name: gw.name,
@@ -764,6 +810,8 @@ export async function gatewayCommand(pi: ExtensionAPI, args: string, ctx: Extens
       return rest.length === 0 && ctx.hasUI
         ? openSpeedMenu(pi, ctx)
         : speedCommand(pi, ctx, rest);
+    case "classifier":
+      return openClassifierMenu(pi, ctx);
     case "set-price":
       return setPriceCommand(pi, ctx, rest);
     case "help":
@@ -784,6 +832,7 @@ function mainMenuChoices(): string[] {
       "Prices",
       "Overrides",
       "Speed",
+      "Classifier",
       "Remove gateway",
       "Help",
     ];
@@ -803,7 +852,7 @@ function gatewayMenuTitle(): string {
   } else {
     for (const gw of config.gateways) {
       const cached = cache[gw.name];
-      lines.push(`  • ${gw.name}: ${cached?.length ?? 0} cached models`);
+      lines.push(`  • ${gw.name}: ${cached?.length ?? 0} cached models, ${classifierCount(gw)} classifiers`);
     }
   }
   lines.push("", "Choose an action:");
@@ -823,6 +872,7 @@ async function openGatewayMenu(pi: ExtensionAPI, ctx: ExtensionCommandContext): 
     if (choice === "Prices") await openPriceMenu(pi, ctx);
     if (choice === "Overrides") await openOverridesMenu(pi, ctx);
     if (choice === "Speed") await openSpeedMenu(pi, ctx);
+    if (choice === "Classifier") await openClassifierMenu(pi, ctx);
     if (choice === "Remove gateway") await removeGatewayCommand(ctx);
     if (choice === "Help") showGatewayHelp(ctx);
   }
@@ -901,6 +951,119 @@ async function openOverridesMenu(pi: ExtensionAPI, ctx: ExtensionCommandContext)
   if (choice === "List overrides") await overridesCommand(pi, ctx, "list");
   if (choice === "Add override") await overridesCommand(pi, ctx, "add");
   if (choice === "Remove override") await overridesCommand(pi, ctx, "remove");
+}
+
+async function pickModelId(ctx: ExtensionCommandContext, gw: GatewayConfig): Promise<string | undefined> {
+  const cached = loadCache()[gw.name];
+  const manual = "Enter model ID manually";
+  const choice = Array.isArray(cached) && cached.length
+    ? await ctx.ui.select(`Select model for ${gw.name}`, [...cached, manual]) : manual;
+  return choice === manual ? ctx.ui.input("Model ID (e.g. gpt-6-luna)") : choice;
+}
+
+async function openClassifierMenu(pi: ExtensionAPI, ctx: ExtensionCommandContext): Promise<void> {
+  const { ui } = ctx;
+  const action = ctx.hasUI ? await ui.select("AI Gateway classifiers", [
+    "List classifiers", "Add classifier", "Edit classifier", "Test classifier", "Remove classifier",
+  ]) : "List classifiers";
+  if (!action) return;
+  const gw = await pickGateway(ctx);
+  if (!gw) return;
+  const error = validateGateway(gw);
+  if (error) return ui.notify(error, "error");
+  let classifiers: Record<string, ClassifierConfig> = { ...gw.classifiers };
+  const ids = Object.keys(classifiers);
+  const adding = action === "Add classifier";
+  if (!adding && !ids.length) return ui.notify(`No classifiers configured for "${gw.name}".`, "info");
+  if (action === "List classifiers") {
+    const lines = Object.entries(classifiers).map(([id, m]) =>
+      `• ${id}: ${m.api}, ${m.contextWindow ?? DEFAULT_CONTEXT_WINDOW} tokens, ${(m.input ?? ["text"]).join(" + ")}`);
+    return ui.notify(`Classifiers for "${gw.name}":\n${lines.join("\n")}`, "info");
+  }
+
+  const id = adding ? (await pickModelId(ctx, gw))?.trim() : await ui.select(`${action}: ${gw.name}`, ids);
+  if (id === undefined) return;
+  if (!id) return ui.notify("A non-empty model ID is required.", "warning");
+  const current = Object.hasOwn(classifiers, id) ? classifiers[id] : undefined;
+  if (adding && current) return ui.notify(`"${id}" already exists. Choose Edit classifier.`, "warning");
+  if (action === "Test classifier") return testClassifier(ctx, gw, id);
+  const removing = action === "Remove classifier";
+  if (removing) {
+    if (!await ui.confirm(`Remove classifier: ${gw.name}/${id}`, "This does not remove the chat model.")) return;
+    delete classifiers[id];
+  } else {
+    const apis = Object.keys(CLASSIFIER_APIS) as ClassifierConfig["api"][];
+    const labels = apis.map((api) => CLASSIFIER_APIS[api] + (current?.api === api ? " (current)" : ""));
+    const choice = await ui.select(`Classifier API: ${gw.name}/${id}`, labels);
+    if (!choice) return;
+    const api = apis[labels.indexOf(choice)];
+    const provider = api === "openai-decisions" ? "openai" : "typesafe";
+    const suggested = current?.contextWindow ??
+      ctx.modelRegistry?.findOfType?.("classifier", provider, id)?.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
+    const value = await ui.input(`Context window (Enter for ${suggested})`, String(suggested));
+    if (value === undefined) return;
+    const contextWindow = value.trim() ? toPositiveInt(value) : suggested;
+    if (!contextWindow) return ui.notify("Context window must be a positive integer", "error");
+    const inputs = ["Text only", "Text + image (Vision)"];
+    if (current?.input?.includes("image")) inputs.reverse();
+    const input = await ui.select("Classifier input", inputs);
+    if (!input) return;
+    classifiers = {
+      ...classifiers,
+      [id]: { api, contextWindow, input: input === "Text only" ? ["text"] : ["text", "image"] },
+    };
+  }
+
+  const next = { ...gw, classifiers: Object.keys(classifiers).length ? classifiers : undefined };
+  try {
+    updateGateway(next);
+  } catch (e) {
+    return ui.notify(`Classifier was not saved: ${e instanceof Error ? e.message : String(e)}`, "error");
+  }
+  if (!next.classifiers && !loadCache()[gw.name]?.length) {
+    try {
+      pi.unregisterProvider(gw.name);
+    } catch (e) {
+      return ui.notify(`Classifier removed from config. Retry /reload: ${e instanceof Error ? e.message : String(e)}`, "warning");
+    }
+  } else if (!await reregister(pi, next, ctx)) {
+    return ui.notify("Classifier configuration saved but not applied. Retry /reload.", "warning");
+  }
+  ui.notify(`${removing ? "Removed" : "Saved"} classifier "${gw.name}/${id}".`, "info");
+}
+
+async function testClassifier(ctx: ExtensionCommandContext, gw: GatewayConfig, id: string): Promise<void> {
+  const { ui, modelRegistry } = ctx;
+  const model = modelRegistry?.findOfType?.("classifier", gw.name, id);
+  if (!model || model.api !== gw.classifiers?.[id]?.api || model.baseUrl !== normalizeBaseUrl(gw.baseUrl)) {
+    return ui.notify(`Classifier "${gw.name}/${id}" is not registered as configured. Use Pi 1.11+ and /reload.`, "warning");
+  }
+  const message = "The login API returns HTTP 502.";
+  const warning = model.baseUrl.startsWith("http:") ? "\nHTTP sends the API key without encryption." : "";
+  if (!await ui.confirm(`Test ${gw.name}/${id} (${model.api})`, `Send one potentially billable request: "${message}"${warning}`)) return;
+  ui.setStatus("ai-gateway", `Testing ${gw.name}/${id}...`);
+  const started = Date.now();
+  const criteria = { product: "Product feature requests", technical: "Technical failures" };
+  try {
+    const result = await modelRegistry.classify(model, {
+      state: { message },
+      questions: { department: { type: "choice", instructions: "Which team should handle this ticket?", criteria } },
+    }, { signal: ctx.signal, timeoutMs: FETCH_TIMEOUT_MS, maxRetries: 0 });
+    if (result.stopReason !== "stop") {
+      return ui.notify(`Classifier test failed: ${result.errorMessage ?? result.stopReason}`, "error");
+    }
+    const answer = result.answers.department;
+    if (answer?.type !== "choice" || !Object.hasOwn(criteria, answer.choice)) {
+      return ui.notify("Classifier test failed: invalid department answer.", "error");
+    }
+    const usage = result.usage ? `, ${result.usage.totalTokens} tokens` : "";
+    ui.notify(`${gw.name}/${id}: ${answer.choice} (confidence ${answer.confidence}, ${Date.now() - started} ms${usage})\n` +
+      `Probabilities: ${JSON.stringify(answer.probabilities)}`, "info");
+  } catch (e) {
+    ui.notify(`Classifier test failed: ${e instanceof Error ? e.message : String(e)}`, "error");
+  } finally {
+    ui.setStatus("ai-gateway", undefined);
+  }
 }
 
 async function openSpeedMenu(pi: ExtensionAPI, ctx: ExtensionCommandContext): Promise<void> {
@@ -1014,6 +1177,7 @@ function showGatewayHelp(ctx: ExtensionCommandContext): void {
       "  /ai-gateway remove <name>   Remove gateway\n" +
       "  /ai-gateway overrides       Model metadata overrides\n" +
       "  /ai-gateway speed           Model speed settings (list | add | remove)\n" +
+      "  /ai-gateway classifier      Manage and test native classifiers\n" +
       "  /ai-gateway set-price       Prices and presets",
     "info",
   );
@@ -1290,14 +1454,16 @@ async function overridesCommand(pi: ExtensionAPI, ctx: ExtensionCommandContext, 
 async function reregister(pi: ExtensionAPI, gw: GatewayConfig, ctx: ExtensionCommandContext): Promise<boolean> {
   ctx.ui.setStatus("ai-gateway", `Re-registering ${gw.name}...`);
   try {
-    const cached = readModelCache()[gw.name];
-    if (!cached?.length) {
+    const error = validateGateway(gw);
+    if (error) throw new Error(error);
+    const cached = readModelCache()[gw.name] ?? [];
+    if (!cached.length && !classifierCount(gw)) {
       ctx.ui.notify(`No cached models for "${gw.name}". Run /ai-gateway fetch ${gw.name}.`, "warning");
       return false;
     }
     const dataDir = findPiAiDataDir() ?? "";
     registerModels(pi, gw, buildCatalogIndex(dataDir), cached, buildOpenAIResponsesModelIds(dataDir));
-    ctx.ui.notify(`Gateway "${gw.name}" re-registered: ${cached.length} models`, "info");
+    ctx.ui.notify(`Gateway "${gw.name}" re-registered: ${cached.length} chat models, ${classifierCount(gw)} classifiers`, "info");
     return true;
   } catch (error) {
     ctx.ui.notify(`Re-registration failed: ${error instanceof Error ? error.message : String(error)}`, "error");
@@ -1323,13 +1489,7 @@ async function overridesAdd(
   const argCtx = toPositiveInt(args[1] ?? "");
   const argMax = toPositiveInt(args[2] ?? "");
 
-  if (!modelId && ctx.hasUI) {
-    const cached = loadCache()[gw.name];
-    const ids = Array.isArray(cached) ? cached.filter((id) => typeof id === "string" && id.trim()) : [];
-    const manual = "Enter model ID manually";
-    const choice = ids.length ? await ui.select(`Select model for ${gw.name}`, [...ids, manual]) : manual;
-    modelId = choice === manual ? await ui.input("Model ID (e.g. gpt-5.6-sol)") : choice;
-  }
+  if (!modelId && ctx.hasUI) modelId = await pickModelId(ctx, gw);
   if (!modelId) return;
   modelId = modelId.trim();
   if (!modelId) {
@@ -1532,7 +1692,7 @@ async function addGateway(ctx: ExtensionCommandContext): Promise<void> {
   config.gateways.push(gw);
   saveConfig(config);
   clearGatewayCache(gw.name);
-  ui.notify(`Saved gateway "${gw.name}". Choose Fetch models/prices or run /ai-gateway fetch ${gw.name}.`, "info");
+  ui.notify(`Saved gateway "${gw.name}". Choose Classifier or Fetch models/prices (/ai-gateway fetch ${gw.name}).`, "info");
 }
 
 async function listGateways(ctx: ExtensionCommandContext): Promise<void> {
@@ -1546,7 +1706,7 @@ async function listGateways(ctx: ExtensionCommandContext): Promise<void> {
     const cached = cache[g.name];
     const modelInfo = cached && cached.length > 0 ? `${cached.length} models (cached)` : "not fetched";
     const priceInfo = g.pricePreset ? `price fallback ${g.pricePreset}` : "gateway prices only";
-    return `• ${g.name} → ${normalizeBaseUrl(g.baseUrl)}（${modelInfo}; ${priceInfo}; fetch: /ai-gateway fetch ${g.name}）`;
+    return `• ${g.name} → ${normalizeBaseUrl(g.baseUrl)}（${modelInfo}; ${classifierCount(g)} classifiers; ${priceInfo}; fetch: /ai-gateway fetch ${g.name}）`;
   });
   if (!findPiAiDataDir()) {
     lines.push("Pi's built-in model catalog was not found. Using default metadata and your overrides.");
@@ -1577,8 +1737,8 @@ export default async function (pi: ExtensionAPI): Promise<void> {
       console.error(`[ai-gateway] Skipping gateway "${gw.name ?? "(unnamed)"}": ${err}`);
       continue;
     }
-    const cached = cache[gw.name];
-    if (!cached?.length) continue;
+    const cached = cache[gw.name] ?? [];
+    if (!cached.length && !classifierCount(gw)) continue;
     try {
       registerModels(pi, gw, catalog, cached, openAIResponsesModelIds);
     } catch (e) {
