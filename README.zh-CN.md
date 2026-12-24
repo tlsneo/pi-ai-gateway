@@ -5,14 +5,14 @@
 把任意 OpenAI 兼容网关（newapi、one-api、自建代理等）注册为 [Pi](https://pi.dev) 的 provider。
 
 - **交互式 TUI 菜单**：运行 `/ai-gateway`，不用记子命令也能管理网关
-- **自动发现模型**：启动时 fetch `{baseUrl}/v1/models`；也可随时 `/ai-gateway fetch` 刷新模型和价格，无需重启
+- **手动刷新模型**：Pi、Subagent 启动和 `/reload` 时只读本地缓存，不联网拉取模型或价格，也不轮询。运行 `/ai-gateway fetch` 可立即更新。
 - **按模型协议路由**：模型 API 覆盖优先于网关设置；新建网关默认让官方目录中的 OpenAI Responses 模型走 `/v1/responses`，其他模型走 `/v1/chat/completions`
 - **自动借元数据**：从 Pi 内置模型目录（`pi update --models` 刷新的那份）借用思考强度 / 思考档位 / 上下文 / compat
 - **网关实际价格优先**：网关支持时自动读取 `{网关根地址}/api/pricing`，包括按上下文长度分档的价格，也会补上只出现在价格表里的模型
 - **可选价格预设**：网关缺少某模型价格时，可按网关显式选择 Models.dev 或 BaseLLM；手动价格始终最高优先级
 - **按模型请求 Speed**：独立菜单设置 Off / Fast / Ultrafast，默认关闭；只请求服务档位，不确认后端加速
 - **零噪音**：自动剔除 image / embedding / tts 等不可聊天的模型
-- **弹性**：单网关失败不影响 Pi 启动，断网时用上次缓存降级
+- **离线启动**：手动拉取模型列表失败时保留上次的缓存
 - **零依赖**：纯扩展，无第三方 npm 依赖
 
 ## 安装
@@ -37,10 +37,10 @@ pi install ./pi-ai-gateway
 /ai-gateway
 ```
 
-然后选择操作：
+首次使用先选 `Add gateway` 保存网关，再选 `Fetch models/prices` 拉取模型和价格。之后在 `/model` 中选择模型，无需重启。旧版缓存中的模型 ID 仍可用，升级后请手动刷新一次以缓存价格。
 
-- `Add gateway` — 添加 OpenAI 兼容网关
-- `Fetch models/prices` — 不重启 Pi，刷新模型列表和价格
+- `Add gateway` — 仅保存网关配置
+- `Fetch models/prices` — 手动刷新并缓存模型和价格
 - `Prices` — 选择价格回退预设或设置手动价格
 - `Overrides` — 按模型设置 API 路由、上下文、最大输出、思考支持和图片输入（Vision）
 - `Speed` — 按模型请求 Off / Fast / Ultrafast，与 Overrides 独立
@@ -87,7 +87,7 @@ overrides[modelId].api > 网关 api > apiRouting: "auto"（canonical 目录）> 
 
 自动路由依据是 Pi 自带的 `openai.json`，不是 `gpt-` 前缀，因此 `gpt-oss-*` 和未登记的网关别名在未显式指定协议时仍走 Chat Completions。普通 API Key 网关使用的是 `openai-responses`，不是 `openai-codex-responses`。网关如果不支持 `/v1/responses`，可在模型上显式设置 `"api": "openai-completions"`，或在网关上设置以影响未设模型 API 覆盖的模型。路由不会探测后端支持情况，也不会自动回退到另一协议；配置某种 API 不代表真实网关支持它。
 
-如果手动改 JSON，重启 Pi 或运行 `/ai-gateway fetch`；之后 `/model` 里即可看到对应 provider 前缀的全部模型。
+手动添加网关、更换地址或密钥、清空缓存后，请运行 `/ai-gateway fetch <网关名>`。仅修改已有模型的覆盖设置时，`/reload` 即可。
 
 > 密钥安全：配置文件在仓库外，权限自动设为 600。仓库里只有 `ai-gateway.example.json`（占位符，零密钥），请勿提交真实配置文件。
 
@@ -142,7 +142,7 @@ Fast 和 Ultrafast 接受 `gpt-` 聊天模型 ID，排除 `gpt-oss` 及 image �
 手动模型价格 > 网关 /api/pricing > 已选择的回退预设 > $0
 ```
 
-默认不会自动套用公共预设，避免把“官方参考价”误显示成某个代理网关的实际收费。
+默认不使用公共预设。选择或更换预设后，运行 `/ai-gateway fetch` 下载价格。手动价格立即生效，不触发联网。
 
 ```text
 /ai-gateway set-price show
@@ -256,9 +256,12 @@ API routing 选项含义：
 ## 工作原理
 
 ```
-启动时，或运行 /ai-gateway fetch 时，对每个网关：
+仅在手动执行 /ai-gateway fetch 时：
   1. GET {baseUrl}/v1/models            → 模型名单
   2. GET {网关根地址}/api/pricing       → 网关价格 + /v1/models 缺失的模型（尽力获取）
+     获取所选预设价格，缓存模型 ID 和价格（不含密钥及手动覆盖）
+
+启动、重载、修改设置或刷新后，使用本地数据注册模型：
   3. 索引 Pi 内置目录 providers/data/*.json → 能力档案库
   4. 从 Pi 官方 openai.json 建立 Responses 模型集合
   5. 每个模型 id 借能力元数据：
@@ -277,10 +280,10 @@ API routing 选项含义：
 
 | | `~/.pi/agent/ai-gateway.json` | `~/.pi/agent/ai-gateway-cache.json` |
 |---|---|---|
-| 内容 | 网关地址、密钥、覆盖设置、速度设置 | 上次拉到的模型名单快照 |
-| 谁写的 | 你（或 `/ai-gateway` 命令） | 扩展每次注册时自动覆盖 |
-| 生命周期 | 永久（这是配置） | 易失（随时重写/可删） |
-| 用途 | 你的意志，Pi 启动时读取 | 网关不可达时降级兜底 |
+| 内容 | 网关地址、密钥、覆盖设置、速度设置 | 上次手动拉取的模型 ID 和价格 |
+| 谁写的 | 你（或 `/ai-gateway` 命令） | 手动刷新时写入，删除或替换网关时清除对应缓存 |
+| 生命周期 | 永久（这是配置） | 不自动过期，删除后须手动拉取 |
+| 用途 | 启动和修改设置时读取 | 启动和重载时注册模型，无缓存时跳过该网关 |
 
 覆盖和速度设置**必须**在配置文件里——缓存每次拉模型都会被重写，放那里会被冲掉。
 
@@ -306,8 +309,9 @@ PI_TEST_PACKAGE_DIR=/path/to/node_modules/@earendil-works/pi-coding-agent npm te
 
 | 现象 | 处理 |
 |---|---|
-| 启动日志 `未配置网关` | 运行 `/ai-gateway` 选择 `Add gateway`，或创建配置文件 |
+| `/model` 中看不到网关模型 | 运行 `/ai-gateway list`，确认已配置网关，再选择 `Fetch models/prices` |
 | `与 Pi 内置 provider 重名` | 换一个 `name`（如 `my-openai`） |
-| 网关注册失败但 Pi 正常启动 | 看启动日志错误；有缓存会自动降级（日志标注"缓存降级"） |
+| 手动刷新失败 | 检查地址、密钥及网络。`Test gateway` 只测试连通性，不更新缓存。 |
+| 模型能力与预期不符 | 运行 `/ai-gateway list` 检查是否缺少 Pi 内置模型目录。找不到目录时使用默认值和手动覆盖，不在启动时提示。 |
 | 模型/价格看起来还是旧的 | 运行 `/ai-gateway` 选择 `Fetch models/prices`，或运行 `/ai-gateway fetch <name>` |
 | 某模型没有思考档位或缺少 xhigh/max | `/ai-gateway overrides` → `Add override`，开启思考并选择后端支持的扩展档位；保存后用 `/thinking` 切换 |

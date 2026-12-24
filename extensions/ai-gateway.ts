@@ -2,7 +2,7 @@
  * ai-gateway — generic OpenAI-compatible gateway provider registration extension.
  *
  * Registers any OpenAI-compatible gateway (newapi, one-api, etc.) as a Pi provider:
- *   - Automatically fetches {baseUrl}/v1/models at startup for the model list
+ *   - Loads models and prices from disk; /ai-gateway fetch refreshes them on demand
  *   - Borrows capabilities from Pi's built-in model catalog
  *   - Uses gateway-published /api/pricing when available; optional presets fill missing prices
  *   - Optionally routes canonical OpenAI models through the Responses API
@@ -15,9 +15,9 @@
  */
 
 import fs from "node:fs";
+import { findPackageJSON } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import type {
   ExtensionAPI,
   ExtensionCommandContext,
@@ -30,11 +30,11 @@ import {
   MODELS_DEV_PRICE_PRESET_URL,
   ZERO_COST,
   buildModelsDevCatalog,
+  findCatalogCost,
   normalizeCost,
   parseNewApiPricing,
   parseNewApiPricingModelIds,
   parseNewApiRatioCatalog,
-  resolveModelCost,
   type ModelCost,
   type PriceCatalog,
   type PricePreset,
@@ -269,41 +269,16 @@ const DEFAULT_META: ModelMeta = {
 
 /** Locate pi-ai's built-in model data directory; returns null when not found (all defaults then apply). */
 export function findPiAiDataDir(): string | null {
-  const candidates: string[] = [];
-
-  // 1) Derive the package root from the pi process entry
-  //    (under npm/npx, argv[1] is the bin symlink — resolve it first)
-  try {
-    const entryRaw = process.argv[1];
-    if (entryRaw) {
-      const entry = fs.realpathSync(entryRaw);
-      const idx = entry.indexOf("pi-coding-agent");
-      if (idx !== -1) {
-        const pkgRoot = entry.slice(0, idx + "pi-coding-agent".length);
-        candidates.push(
-          path.join(pkgRoot, "node_modules", "@earendil-works", "pi-ai", "dist", "providers", "data"),
-        );
-      }
-    }
-  } catch {
-    // ignore
-  }
-
-  // 2) import.meta.resolve (hit when pi's extension loader provides a package map)
-  try {
-    const resolved = import.meta.resolve("@earendil-works/pi-ai/package.json");
-    if (typeof resolved === "string" && resolved.startsWith("file:")) {
-      candidates.push(path.join(fileURLToPath(resolved), "dist", "providers", "data"));
-    }
-  } catch {
-    // ignore
-  }
-
-  for (const dir of candidates) {
+  // Prefer Pi's own dependency (nested or hoisted); pi-ai does not export ./package.json.
+  for (const entry of [process.argv[1], import.meta.filename]) {
+    if (!entry) continue;
     try {
-      if (dir && fs.existsSync(dir)) return dir;
+      const manifest = findPackageJSON("@earendil-works/pi-ai", fs.realpathSync(entry));
+      if (!manifest) continue;
+      const dir = path.join(path.dirname(manifest), "dist", "providers", "data");
+      if (fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory()) return dir;
     } catch {
-      // ignore
+      // The entry or its pi-ai package may be unavailable in embedded hosts.
     }
   }
   return null;
@@ -312,6 +287,7 @@ export function findPiAiDataDir(): string | null {
 /** Read canonical OpenAI model ids that Pi declares for the standard Responses API. */
 export function buildOpenAIResponsesModelIds(dataDir: string): Set<string> {
   const ids = new Set<string>();
+  if (!dataDir) return ids;
   const file = path.join(dataDir, OPENAI_CATALOG_FILENAME);
   if (!fs.existsSync(file)) return ids;
 
@@ -540,33 +516,68 @@ export async function fetchModelIds(gw: GatewayConfig): Promise<string[]> {
     throw new Error(`GET ${url} → HTTP ${res.status}`);
   }
   const body = (await res.json()) as { data?: Array<{ id?: unknown }> };
-  const ids = (body.data ?? [])
-    .map((m) => m.id)
-    .filter((x): x is string => typeof x === "string");
+  if (!Array.isArray(body?.data)) throw new Error("Invalid model list: expected a data array");
+  const ids = body.data.map((m) => m?.id).filter((id): id is string => typeof id === "string" && !!id.trim());
+  if (body.data.length && !ids.length) throw new Error("Invalid model list: no valid IDs");
   return ids;
 }
 
-export function loadCache(): Record<string, string[]> {
+interface CachedModel {
+  id: string;
+  cost?: ModelCost;
+  pricePreset?: PricePreset;
+}
+
+// Older snapshots contain only model IDs. Never persist credentials or manual overrides here.
+function cachedModels(entries: unknown): CachedModel[] {
+  if (!Array.isArray(entries)) return [];
+  const models: CachedModel[] = [];
+  for (const entry of entries) {
+    const id = typeof entry === "string" ? entry : entry?.id;
+    if (typeof id !== "string" || !id.trim() || NOISE_PATTERN.test(id)) continue;
+    const cost = normalizeCost(entry.cost);
+    if (entry.pricePreset && entry.pricePreset !== "models-dev" && entry.pricePreset !== "basellm") {
+      models.push({ id });
+    } else {
+      models.push({ id, cost, pricePreset: entry.pricePreset });
+    }
+  }
+  return models;
+}
+
+function readModelCache(): Record<string, CachedModel[]> {
   try {
-    const p = cachePath();
-    if (!fs.existsSync(p)) return {};
-    const parsed = JSON.parse(fs.readFileSync(p, "utf8"));
-    return parsed && typeof parsed === "object" ? (parsed as Record<string, string[]>) : {};
+    const parsed = JSON.parse(fs.readFileSync(cachePath(), "utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    return Object.fromEntries(Object.entries(parsed).map(([name, entries]) => [name, cachedModels(entries)]));
   } catch {
     return {};
   }
 }
 
-export function saveCache(cache: Record<string, string[]>): void {
+export function loadCache(): Record<string, string[]> {
+  return Object.fromEntries(Object.entries(readModelCache()).map(([name, models]) => [name, models.map((m) => m.id)]));
+}
+
+export function saveCache(cache: Record<string, string[] | CachedModel[]>): boolean {
   try {
     const p = cachePath();
     fs.mkdirSync(path.dirname(p), { recursive: true });
-    const tmp = `${p}.tmp`;
+    const tmp = `${p}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(cache, null, 2) + "\n", "utf8");
     fs.renameSync(tmp, p);
-  } catch {
-    // cache write failure must not block
+    return true;
+  } catch (error) {
+    console.warn(`[ai-gateway] Could not save model cache: ${error instanceof Error ? error.message : String(error)}`);
+    return false;
   }
+}
+
+function clearGatewayCache(name: string): void {
+  const cache = readModelCache();
+  if (!Object.hasOwn(cache, name)) return;
+  delete cache[name];
+  saveCache(cache);
 }
 
 export function resolveModelApi(
@@ -642,42 +653,57 @@ export async function registerGateway(
   pi: ExtensionAPI,
   gw: GatewayConfig,
   catalog: Map<string, ModelMeta>,
-  cache: Record<string, string[]>,
+  cache: Record<string, string[] | CachedModel[]>,
   openAIResponsesModelIds: ReadonlySet<string> = new Set(),
 ): Promise<RegisterResult> {
   const gatewayPriceInfoPromise = fetchGatewayPriceInfo(gw);
   let ids: string[];
-  let degraded = false;
   try {
     ids = await fetchModelIds(gw);
   } catch (e) {
-    const cached = cache[gw.name];
-    if (cached && cached.length > 0) {
-      ids = cached;
-      degraded = true;
-    } else {
-      return {
-        ok: false,
-        gateway: gw.name,
-        modelCount: 0,
-        degraded: false,
-        error: e instanceof Error ? e.message : String(e),
-      };
-    }
+    const cached = cachedModels(cache[gw.name]);
+    if (cached.length) registerModels(pi, gw, catalog, cached, openAIResponsesModelIds);
+    return {
+      ok: cached.length > 0, gateway: gw.name, modelCount: cached.length, degraded: cached.length > 0,
+      error: e instanceof Error ? e.message : String(e),
+    };
   }
 
   const gatewayPriceInfo = await gatewayPriceInfoPromise;
   const filtered = filterModelIds(mergeModelIds(ids, gatewayPriceInfo.modelIds));
   const presetPrices = await fetchPresetPrices(gw.pricePreset, filtered);
-  const gatewayPrices = gatewayPriceInfo.prices;
+  const snapshot = filtered.map((id) => {
+    const cost = findCatalogCost(gatewayPriceInfo.prices, id);
+    if (cost) return { id, cost };
+    return { id, cost: findCatalogCost(presetPrices, id), pricePreset: gw.pricePreset };
+  });
+  registerModels(pi, gw, catalog, snapshot, openAIResponsesModelIds);
+  if (!saveCache({ ...readModelCache(), [gw.name]: snapshot })) {
+    return {
+      ok: false, gateway: gw.name, modelCount: snapshot.length, degraded: false,
+      error: "Models registered for this session, but the cache could not be saved.",
+    };
+  }
+  return { ok: true, gateway: gw.name, modelCount: snapshot.length, degraded: false };
+}
+
+/** Apply current local settings to a snapshot without fetching or rewriting it. */
+function registerModels(
+  pi: ExtensionAPI,
+  gw: GatewayConfig,
+  catalog: Map<string, ModelMeta>,
+  snapshot: CachedModel[],
+  openAIResponsesModelIds: ReadonlySet<string>,
+): void {
   const providerApi = (gw.api as ProviderConfig["api"]) ?? DEFAULT_API;
-  const models = filtered.map((id) => {
+  const models = snapshot.map(({ id, cost, pricePreset }) => {
     const override = gw.overrides?.[id];
     const meta = applyOverrides(id, borrowMeta(catalog, id), gw.overrides);
     const modelApi = resolveModelApi(gw, id, openAIResponsesModelIds);
+    const cachedCost = !pricePreset || pricePreset === gw.pricePreset ? cost : undefined;
     const model = toProviderModel(id, {
       ...meta,
-      cost: resolveModelCost(id, gatewayPrices, presetPrices, override?.cost),
+      cost: normalizeCost(override?.cost) ?? cachedCost ?? ZERO_COST,
     }, modelApi === providerApi ? undefined : modelApi);
     const speed = gw.speed?.[id];
     if (speed === "fast" || speed === "ultrafast") {
@@ -705,10 +731,6 @@ export async function registerGateway(
   };
 
   pi.registerProvider(gw.name, config);
-
-  saveCache({ ...loadCache(), [gw.name]: filtered });
-
-  return { ok: true, gateway: gw.name, modelCount: models.length, degraded };
 }
 
 // ===========================================================================
@@ -722,7 +744,7 @@ export async function gatewayCommand(pi: ExtensionAPI, args: string, ctx: Extens
   const [sub, ...rest] = trimmed.split(/\s+/);
   switch (sub ?? "") {
     case "add":
-      return addGateway(pi, ctx);
+      return addGateway(ctx);
     case "list":
       return listGateways(ctx);
     case "fetch":
@@ -796,7 +818,7 @@ async function openGatewayMenu(pi: ExtensionAPI, ctx: ExtensionCommandContext): 
     if (!choice) return;
     if (choice === "Fetch models/prices") await refreshGatewaysFromMenu(pi, ctx);
     if (choice === "List gateways") await listGateways(ctx);
-    if (choice === "Add gateway") await addGateway(pi, ctx);
+    if (choice === "Add gateway") await addGateway(ctx);
     if (choice === "Test gateway") await testGatewayCommand(ctx);
     if (choice === "Prices") await openPriceMenu(pi, ctx);
     if (choice === "Overrides") await openOverridesMenu(pi, ctx);
@@ -854,6 +876,7 @@ async function removeGatewayCommand(ctx: ExtensionCommandContext, name?: string)
 
   const config = loadConfig();
   saveConfig({ gateways: config.gateways.filter((g) => g.name !== gw.name) });
+  clearGatewayCache(gw.name);
   updateSpeedStatus(ctx);
   ctx.ui.notify(`Removed gateway "${gw.name}". Restart Pi for it to fully take effect`, "info");
 }
@@ -1037,15 +1060,14 @@ export async function refreshGateways(
         continue;
       }
 
-      const result = await registerGateway(pi, gw, catalog, loadCache(), openAIResponsesModelIds);
-      if (result.ok) {
+      const result = await registerGateway(pi, gw, catalog, readModelCache(), openAIResponsesModelIds);
+      if (result.ok && !result.degraded) {
         summary.ok += 1;
         summary.modelCount += result.modelCount;
-        ctx.ui.notify(
-          `Gateway "${result.gateway}" refreshed: ${result.modelCount} models/prices` +
-            (result.degraded ? " (models from cache)" : ""),
-          result.degraded ? "warning" : "info",
-        );
+        ctx.ui.notify(`Gateway "${result.gateway}" refreshed: ${result.modelCount} models/prices`, "info");
+      } else if (result.degraded) {
+        summary.failed += 1;
+        ctx.ui.notify(`Gateway "${result.gateway}" refresh failed: ${result.error}. Using ${result.modelCount} cached models.`, "warning");
       } else {
         summary.failed += 1;
         ctx.ui.notify(`Gateway "${result.gateway}" refresh failed: ${result.error}`, "error");
@@ -1110,7 +1132,8 @@ async function setPriceCommand(pi: ExtensionAPI, ctx: ExtensionCommandContext, a
       }
       const next: GatewayConfig = { ...gw, pricePreset: value === "none" ? undefined : value };
       updateGateway(next);
-      ctx.ui.notify(`Price fallback for "${gw.name}" set to ${value}; re-registering...`, "info");
+      ctx.ui.notify(`Price fallback for "${gw.name}" set to ${value}.` +
+        (next.pricePreset ? ` Run /ai-gateway fetch ${gw.name} to download prices.` : ""), "info");
       await reregister(pi, next, ctx);
       return;
     }
@@ -1267,18 +1290,15 @@ async function overridesCommand(pi: ExtensionAPI, ctx: ExtensionCommandContext, 
 async function reregister(pi: ExtensionAPI, gw: GatewayConfig, ctx: ExtensionCommandContext): Promise<boolean> {
   ctx.ui.setStatus("ai-gateway", `Re-registering ${gw.name}...`);
   try {
-    const dataDir = findPiAiDataDir() ?? "";
-    const catalog = buildCatalogIndex(dataDir);
-    const result = await registerGateway(pi, gw, catalog, loadCache(), buildOpenAIResponsesModelIds(dataDir));
-    if (result.ok) {
-      ctx.ui.notify(
-        `Gateway "${gw.name}" re-registered: ${result.modelCount} models` + (result.degraded ? " (cache degraded)" : ""),
-        "info",
-      );
-    } else {
-      ctx.ui.notify(`Re-registration failed: ${result.error}`, "error");
+    const cached = readModelCache()[gw.name];
+    if (!cached?.length) {
+      ctx.ui.notify(`No cached models for "${gw.name}". Run /ai-gateway fetch ${gw.name}.`, "warning");
+      return false;
     }
-    return result.ok;
+    const dataDir = findPiAiDataDir() ?? "";
+    registerModels(pi, gw, buildCatalogIndex(dataDir), cached, buildOpenAIResponsesModelIds(dataDir));
+    ctx.ui.notify(`Gateway "${gw.name}" re-registered: ${cached.length} models`, "info");
+    return true;
   } catch (error) {
     ctx.ui.notify(`Re-registration failed: ${error instanceof Error ? error.message : String(error)}`, "error");
     return false;
@@ -1480,7 +1500,7 @@ export function createGatewayConfig(name: string, baseUrl: string, apiKey: strin
   };
 }
 
-async function addGateway(pi: ExtensionAPI, ctx: ExtensionCommandContext): Promise<void> {
+async function addGateway(ctx: ExtensionCommandContext): Promise<void> {
   const { ui } = ctx;
   if (!ctx.hasUI) {
     ui.notify("Interactive wizard is not supported in this mode. Edit ~/.pi/agent/ai-gateway.json directly", "warning");
@@ -1511,25 +1531,8 @@ async function addGateway(pi: ExtensionAPI, ctx: ExtensionCommandContext): Promi
   }
   config.gateways.push(gw);
   saveConfig(config);
-  ui.notify(`Saved to ~/.pi/agent/ai-gateway.json`, "info");
-
-  ui.setStatus("ai-gateway", `Registering ${gw.name}...`);
-  try {
-    const dataDir = findPiAiDataDir() ?? "";
-    const catalog = buildCatalogIndex(dataDir);
-    const result = await registerGateway(pi, gw, catalog, loadCache(), buildOpenAIResponsesModelIds(dataDir));
-    if (result.ok) {
-      ui.notify(
-        `Gateway "${gw.name}" registered: ${result.modelCount} models` + (result.degraded ? " (using cache, gateway currently unreachable)" : ""),
-        "info",
-      );
-    } else {
-      ui.notify(`Gateway "${gw.name}" registration failed: ${result.error}`, "error");
-    }
-  } finally {
-    ui.setStatus("ai-gateway", undefined);
-    updateSpeedStatus(ctx);
-  }
+  clearGatewayCache(gw.name);
+  ui.notify(`Saved gateway "${gw.name}". Choose Fetch models/prices or run /ai-gateway fetch ${gw.name}.`, "info");
 }
 
 async function listGateways(ctx: ExtensionCommandContext): Promise<void> {
@@ -1545,6 +1548,9 @@ async function listGateways(ctx: ExtensionCommandContext): Promise<void> {
     const priceInfo = g.pricePreset ? `price fallback ${g.pricePreset}` : "gateway prices only";
     return `• ${g.name} → ${normalizeBaseUrl(g.baseUrl)}（${modelInfo}; ${priceInfo}; fetch: /ai-gateway fetch ${g.name}）`;
   });
+  if (!findPiAiDataDir()) {
+    lines.push("Pi's built-in model catalog was not found. Using default metadata and your overrides.");
+  }
   ctx.ui.notify(`${config.gateways.length} gateways configured:\n${lines.join("\n")}`, "info");
 }
 
@@ -1558,18 +1564,12 @@ export default async function (pi: ExtensionAPI): Promise<void> {
   pi.on("model_select", (_event, ctx) => updateSpeedStatus(ctx));
 
   const config = loadConfig();
-  if (config.gateways.length === 0) {
-    console.warn("[ai-gateway] No gateways configured: run /ai-gateway add or create ~/.pi/agent/ai-gateway.json");
-    return;
-  }
+  if (!config.gateways.length) return;
 
-  const dataDir = findPiAiDataDir();
-  if (!dataDir) {
-    console.warn("[ai-gateway] pi-ai built-in model catalog not found; all models will use default metadata");
-  }
-  const catalog = buildCatalogIndex(dataDir ?? "");
-  const openAIResponsesModelIds = buildOpenAIResponsesModelIds(dataDir ?? "");
-  const cache = loadCache();
+  const cache = readModelCache();
+  const dataDir = findPiAiDataDir() ?? "";
+  const catalog = buildCatalogIndex(dataDir);
+  const openAIResponsesModelIds = buildOpenAIResponsesModelIds(dataDir);
 
   for (const gw of config.gateways) {
     const err = validateGateway(gw);
@@ -1577,16 +1577,10 @@ export default async function (pi: ExtensionAPI): Promise<void> {
       console.error(`[ai-gateway] Skipping gateway "${gw.name ?? "(unnamed)"}": ${err}`);
       continue;
     }
+    const cached = cache[gw.name];
+    if (!cached?.length) continue;
     try {
-      const result = await registerGateway(pi, gw, catalog, cache, openAIResponsesModelIds);
-      if (result.ok) {
-        console.log(
-          `[ai-gateway] Registered "${result.gateway}": ${result.modelCount} models` +
-            (result.degraded ? " (cache degraded)" : ""),
-        );
-      } else {
-        console.error(`[ai-gateway] Gateway "${result.gateway}" registration failed: ${result.error}`);
-      }
+      registerModels(pi, gw, catalog, cached, openAIResponsesModelIds);
     } catch (e) {
       console.error(`[ai-gateway] Gateway "${gw.name}" error: ${e instanceof Error ? e.message : String(e)}`);
     }

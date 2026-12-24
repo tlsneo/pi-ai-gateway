@@ -24,7 +24,9 @@ test("Speed/routing integration: real Pi session switches APIs, tiers and Vision
     fs.rmSync(dir, { recursive: true, force: true });
   });
   const requests: Array<{ url: string; headers: Record<string, unknown>; body: Record<string, unknown> }> = [];
+  const discovery: string[] = [];
   const server = createServer(async (req, res) => {
+    if (req.method === "GET") discovery.push(req.url!);
     if (req.url === "/v1/models") {
       res.setHeader("Content-Type", "application/json");
       res.end(JSON.stringify({ data: [{ id: "gpt-5.5" }, { id: "gpt-other" }] }));
@@ -106,6 +108,9 @@ test("Speed/routing integration: real Pi session switches APIs, tiers and Vision
       else statuses.set(key, value);
     },
   } });
+  assert.deepEqual(discovery, []);
+  await session.prompt("/ai-gateway fetch gw");
+  assert.deepEqual(discovery.sort(), ["/api/pricing", "/api/status", "/v1/models"]);
   await session.setModel(runtime.getModel("gw", "gpt-5.5"));
   session.setThinkingLevel("high");
   assert.equal(statuses.has("ai-gateway-speed"), false);
@@ -197,6 +202,7 @@ test("Speed/routing integration: real Pi session switches APIs, tiers and Vision
   const messages = requests.at(-1)!.body.messages as { content: { type: string; image_url?: { url: string } }[] }[];
   const image = messages.at(-1)!.content.find((part) => part.type === "image_url");
   assert.equal(image?.image_url?.url, `data:image/png;base64,${png}`);
+  assert.equal(discovery.length, 3, "changing settings must not refetch models or prices");
   assert.equal(requestsFromHooks, requests.length);
   assert.equal(responsesFromHooks, requests.length);
   assert.ok(streamEvents >= requests.length);

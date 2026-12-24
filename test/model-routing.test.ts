@@ -26,6 +26,7 @@ function fixture(t: TestContext, gateways: GatewayConfig[] = [gateway]) {
     fs.rmSync(dir, { recursive: true, force: true });
   });
   saveConfig({ gateways });
+  saveCache(Object.fromEntries(gateways.map((gw) => [gw.name, ["gpt-alias", "gpt-other"]])));
   t.mock.method(globalThis, "fetch", async (input: unknown) => String(input).endsWith("/v1/models")
     ? Response.json({ data: [{ id: "gpt-alias" }, { id: "gpt-other" }] })
     : new Response("not found", { status: 404 }));
@@ -87,7 +88,7 @@ test("model input TUI: enables Vision for one model, keeps it across edits and r
   const saved = loadConfig().gateways[0];
   assert.equal(validateGateway(saved), null);
   assert.deepEqual(saved.overrides!["gpt-alias"], { ...original, input: ["text", "image"] });
-  assert.deepEqual(f.registrations[0].config.models!.map((m) => "input" in m && m.input), [["text", "image"], ["text"]]);
+  assert.deepEqual(f.registrations[0].config.models!.map((m) => "input" in m && m.input), [["text"], ["text", "image"]]);
 
   f.answers.push("Keep", "", "Keep", "Keep", "Keep");
   await gatewayCommand(f.pi, "overrides add gpt-alias 300000", f.ctx);
@@ -97,7 +98,7 @@ test("model input TUI: enables Vision for one model, keeps it across edits and r
   f.answers.push("Keep", "", "", "Keep", "Keep", "Text only");
   await gatewayCommand(f.pi, "overrides add gpt-alias", f.ctx);
   assert.deepEqual(loadConfig().gateways[0].overrides!["gpt-alias"].input, ["text"]);
-  const model = f.registrations.at(-1)!.config.models![0];
+  const model = f.registrations.at(-1)!.config.models!.find((m) => m.id === "gpt-alias")!;
   assert.deepEqual("input" in model && model.input, ["text"]);
 });
 
@@ -119,7 +120,7 @@ test("model API TUI: API-only change saves, re-registers and preserves metadata,
   const f = fixture(t);
   f.answers.push("gpt-alias", "Responses", "", "", "Keep", "Keep", "Keep");
   await gatewayCommand(f.pi, "overrides add", f.ctx);
-  assert.match(f.prompts[0].title, /^Model ID/);
+  assert.match(f.prompts[0].title, /^Select model for gw/);
   assert.match(f.prompts[1].title, /effective: openai-completions/);
   assert.deepEqual(f.prompts[1].choices, ["Keep", "Auto (follow gateway) (current)", "Chat Completions (/v1/chat/completions)", "Responses (/v1/responses)"]);
   const saved = loadConfig().gateways[0];

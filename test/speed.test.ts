@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import aiGatewayExtension, {
+  cachePath,
   configPath,
   gatewayCommand,
   loadConfig,
@@ -34,6 +35,7 @@ function fixture(t: TestContext, gateways: GatewayConfig[] = [gateway]) {
   });
   saveConfig({ gateways });
   const models = ["gpt-5.5", "gpt-6.1-sol", "gpt-other", "claude-sonnet"];
+  saveCache(Object.fromEntries(gateways.map((gw) => [gw.name, models])));
   t.mock.method(globalThis, "fetch", async (input: unknown) => String(input).endsWith("/v1/models")
     ? Response.json({ data: models.map((id) => ({ id })) })
     : new Response("not found", { status: 404 }));
@@ -247,12 +249,12 @@ test("Speed registration: later incompatible routing warns and does not send Ult
 test("Speed offline: cached models still apply saved modes and retain independent settings", async (t) => {
   const f = fixture(t);
   saveCache({ gw: ["gpt-5.5", "gpt-other"] });
-  t.mock.method(globalThis, "fetch", async () => { throw new Error("offline"); });
+  const network = t.mock.method(globalThis, "fetch", async () => { throw new Error("offline"); });
   await gatewayCommand(f.pi, "speed add gpt-5.5 fast", f.ctx);
   assert.deepEqual(loadConfig().gateways[0].speed, { "gpt-5.5": "fast" });
   const selected = f.registrations.at(-1)!.config.models![0];
   assert.deepEqual("samplingParams" in selected && selected.samplingParams, { service_tier: "priority" });
-  assert.ok(f.notices.some((s) => s.includes("cache degraded")));
+  assert.equal(network.mock.callCount(), 0);
   assert.ok(f.notices.at(-1)!.includes("Subsequent requests"));
   await gatewayCommand(f.pi, "speed add gpt-5.5 off", f.ctx);
   assert.deepEqual(loadConfig().gateways[0].speed, { "gpt-5.5": "off" });
@@ -298,6 +300,73 @@ test("Speed status: uses the current registered model, not saved or other-provid
   f.ctx.model = undefined;
   updateSpeedStatus(f.ctx);
   assert.equal(f.statuses.has("ai-gateway-speed"), false);
+});
+
+test("startup: silently use legacy IDs without network, skip missing cache and report catalog issues on list", async (t) => {
+  const f = fixture(t, [{ ...gateway, pricePreset: "models-dev" }]);
+  const network = t.mock.method(globalThis, "fetch", async () => { throw new Error("offline"); });
+  const log = t.mock.method(console, "log", () => {});
+  const warn = t.mock.method(console, "warn", () => {});
+  const error = t.mock.method(console, "error", () => {});
+  t.mock.method(fs, "realpathSync", () => { throw new Error("no Pi entry"); });
+
+  await aiGatewayExtension(f.pi);
+  assert.equal(f.registrations.length, 1);
+  assert.equal(log.mock.callCount(), 0);
+  assert.equal(warn.mock.callCount(), 0);
+  assert.equal(error.mock.callCount(), 0);
+  await gatewayCommand(f.pi, "list", f.ctx);
+  assert.match(f.notices.at(-1)!, /4 models \(cached\)[\s\S]*built-in model catalog was not found/);
+
+  saveCache({});
+  await aiGatewayExtension(f.pi);
+  assert.equal(f.registrations.length, 1);
+  assert.equal(error.mock.callCount(), 0);
+  assert.equal(warn.mock.callCount(), 0);
+  assert.equal(network.mock.callCount(), 0);
+  await gatewayCommand(f.pi, "list", f.ctx);
+  assert.match(f.notices.at(-1)!, /not fetched.*ai-gateway fetch gw/);
+});
+
+test("manual fetch: restart restores gateway and preset prices, failed refresh preserves the snapshot", async (t) => {
+  const f = fixture(t, [{ ...gateway, pricePreset: "models-dev" }]);
+  saveCache({});
+  t.mock.method(globalThis, "fetch", async (input: unknown) => {
+    const url = String(input);
+    if (url.endsWith("/v1/models")) return Response.json({ data: [{ id: "gpt-5.5" }, { id: "other" }] });
+    if (url.endsWith("/api/pricing")) return Response.json({ data: [{ model_name: "gpt-5.5", model_ratio: 4 }] });
+    if (url === "https://models.dev/api.json") return Response.json({ vendor: { models: { other: { cost: { input: 3, output: 4 } } } } });
+    return new Response("missing", { status: 404 });
+  });
+  await gatewayCommand(f.pi, "fetch gw", f.ctx);
+  const rates = () => f.registrations.at(-1)!.config.models!.map((model) => model.cost.input);
+  assert.deepEqual(rates(), [1, 3]);
+  const snapshot = fs.readFileSync(cachePath(), "utf8");
+  assert.ok(!snapshot.includes(gateway.apiKey));
+
+  const network = t.mock.method(globalThis, "fetch", async () => { throw new Error("offline"); });
+  await gatewayCommand(f.pi, "set-price remove gpt-5.5", f.ctx);
+  await aiGatewayExtension(f.pi);
+  assert.deepEqual(rates(), [8, 3]);
+  await gatewayCommand(f.pi, "set-price preset none", f.ctx);
+  assert.deepEqual(rates(), [8, 0]);
+  assert.equal(network.mock.callCount(), 0);
+
+  await gatewayCommand(f.pi, "fetch gw", f.ctx);
+  assert.match(f.notices.at(-1)!, /refresh failed: offline.*cached models/);
+  assert.deepEqual(rates(), [8, 0]);
+  assert.equal(fs.readFileSync(cachePath(), "utf8"), snapshot);
+});
+
+test("adding a gateway saves configuration without discovery and prompts for manual fetch", async (t) => {
+  const f = fixture(t, []);
+  const network = t.mock.method(globalThis, "fetch", async () => { throw new Error("offline"); });
+  f.answers.push("demo", "https://gateway.example/v1", "sk-test");
+  await gatewayCommand(f.pi, "add", f.ctx);
+  assert.match(f.notices.at(-1)!, /ai-gateway fetch demo/);
+  await aiGatewayExtension(f.pi);
+  assert.equal(f.registrations.length, 0);
+  assert.equal(network.mock.callCount(), 0);
 });
 
 test("Speed status: restores on session start/reload and clears on model switches", async (t) => {

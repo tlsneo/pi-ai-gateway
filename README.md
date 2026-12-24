@@ -5,14 +5,14 @@
 Register any OpenAI-compatible gateway (newapi, one-api, self-hosted proxies, ...) as a [Pi](https://pi.dev) provider.
 
 - **Interactive TUI menu**: run `/ai-gateway` to manage gateways without memorizing subcommands
-- **Automatic model discovery**: fetches `{baseUrl}/v1/models` at startup; run `/ai-gateway fetch` anytime to refresh models/prices without restart
+- **On-demand model discovery**: Pi startup, subagents, and `/reload` read the local cache without fetching models or prices. No background polling. Run `/ai-gateway fetch` to refresh.
 - **Per-model protocol routing**: model API overrides take priority over gateway settings; newly added gateways default to `/v1/responses` for canonical OpenAI Responses models and `/v1/chat/completions` for others
 - **Automatic metadata borrowing**: imports thinking support / thinking levels / context window / compat from Pi's built-in model catalog (the one refreshed by `pi update --models`)
 - **Gateway-aware pricing**: uses NewAPI-compatible `{gatewayRoot}/api/pricing` whenever available, including context-length price tiers and pricing-only model IDs
 - **Optional price presets**: when a gateway does not publish a model price, opt into Models.dev or BaseLLM defaults per gateway; manual prices always win
 - **Per-model Speed requests**: a separate menu for Off / Fast / Ultrafast, off by default; requests a service tier without confirming backend acceleration
 - **Zero noise**: automatically filters out non-chat models (image / embedding / tts / rerank)
-- **Resilient**: a failing gateway never breaks Pi startup; falls back to a cached model list when offline
+- **Offline startup**: a failed model-list fetch keeps the last cached snapshot
 - **Zero dependencies**: pure extension, no third-party npm packages
 
 ## Install
@@ -37,10 +37,10 @@ Run the TUI menu:
 /ai-gateway
 ```
 
-Then pick an action:
+First choose `Add gateway`, then `Fetch models/prices`. Select a model in `/model` without restarting Pi. Older caches with model IDs still work; fetch once after upgrading to cache prices as well.
 
-- `Add gateway` — save a new OpenAI-compatible gateway
-- `Fetch models/prices` — refresh model list and prices without restarting Pi
+- `Add gateway` — save the gateway configuration only
+- `Fetch models/prices` — refresh and cache models and prices on demand
 - `Prices` — choose a fallback preset or set manual prices
 - `Overrides` — set API routing, context window, max output tokens, thinking support, and image input (Vision) per model
 - `Speed` — request Off / Fast / Ultrafast per model, independently of Overrides
@@ -87,7 +87,7 @@ overrides[modelId].api > gateway api > apiRouting: "auto" (canonical catalog) > 
 
 Automatic routing uses Pi's bundled `openai.json`, not a `gpt-` name prefix, so `gpt-oss-*` and unregistered gateway aliases stay on Chat Completions unless explicitly routed otherwise. Regular API-key gateways use `openai-responses`, not `openai-codex-responses`. If the gateway does not support `/v1/responses`, set `"api": "openai-completions"` on the model, or on the gateway for models without a model API override. Routing does not probe backend support or automatically fall back to another protocol; a configured API does not guarantee that the gateway supports it.
 
-If you edit the JSON manually, restart Pi or run `/ai-gateway fetch`; all models then appear under `/model` with the configured provider prefix.
+Run `/ai-gateway fetch <name>` after adding a gateway manually, changing the endpoint or key, or clearing the cache. For edits to existing model overrides, `/reload` is enough.
 
 > Key security: the config file lives outside the repo and is chmod 600 automatically. Only `ai-gateway.example.json` (placeholders, zero secrets) is committed. Never commit the real config file.
 
@@ -142,7 +142,7 @@ Prices are resolved independently for every gateway model:
 manual model cost > gateway /api/pricing > selected fallback preset > $0
 ```
 
-No public preset is applied unless you select it for that gateway. This avoids pretending that an official reference price is the amount charged by an unrelated proxy.
+No public preset is applied by default. After selecting or changing a preset, run `/ai-gateway fetch` to download prices. Manual prices apply immediately without network access.
 
 ```text
 /ai-gateway set-price show
@@ -256,9 +256,12 @@ Settings survive refreshes and restarts. Saving or removing re-registers the gat
 ## How it works
 
 ```
-At startup, or when you run /ai-gateway fetch, for each gateway:
+Only on explicit /ai-gateway fetch:
   1. GET {baseUrl}/v1/models                  → model list
   2. GET {gatewayRoot}/api/pricing            → gateway prices + any models missing from /v1/models (best effort)
+     Fetch the selected preset and cache IDs and prices (no credentials or manual overrides)
+
+Register locally on startup, reload, settings changes, and after a fetch:
   3. Index Pi's built-in catalog providers/data/*.json → capability knowledge base
   4. Build a Responses-model set from Pi's canonical openai.json
   5. For each model id, borrow capabilities:
@@ -277,10 +280,10 @@ At startup, or when you run /ai-gateway fetch, for each gateway:
 
 | | `~/.pi/agent/ai-gateway.json` | `~/.pi/agent/ai-gateway-cache.json` |
 |---|---|---|
-| Content | Gateway URL, key, overrides, speed settings | Snapshot of the last fetched model list |
-| Written by | You (or the `/ai-gateway` commands) | The extension, overwritten on every registration |
-| Lifetime | Permanent (this is the config) | Ephemeral (rewritten anytime, safe to delete) |
-| Purpose | Your intent, read at Pi startup | Offline fallback when the gateway is unreachable |
+| Content | Gateway URL, key, overrides, speed settings | Last fetched model IDs and prices |
+| Written by | You (or the `/ai-gateway` commands) | Manual fetch; removing or replacing a gateway clears its entry |
+| Lifetime | Permanent (this is the config) | No expiration; fetch again after deleting it |
+| Purpose | Settings for registration | Registration at startup and reload; gateways without cached models are skipped |
 
 Overrides and speed settings **must** live in the config file — the cache is rewritten on every model fetch and would wipe them.
 
@@ -306,8 +309,9 @@ The integration test uses Pi's SDK and a local mock gateway to check tier parame
 
 | Symptom | Fix |
 |---|---|
-| Startup log says `未配置网关` / no gateways configured | Run `/ai-gateway`, choose `Add gateway`, or create the config file |
+| No gateway models in `/model` | Check `/ai-gateway list`, then choose `Fetch models/prices` for the configured gateway |
 | `与 Pi 内置 provider 重名` / name collides with a built-in provider | Choose another `name` (e.g. `my-openai`) |
-| Gateway failed to register but Pi started fine | Check the startup log; a cached model list is used automatically (marked "cache degraded") |
+| Manual refresh failed | Check the URL, key, and network. `Test gateway` checks connectivity without updating the cache. |
+| Unexpected model capabilities | Run `/ai-gateway list` to check for a missing built-in catalog. If unavailable, the extension silently uses defaults and your overrides at startup. |
 | Models/prices look stale | Run `/ai-gateway`, choose `Fetch models/prices`, or run `/ai-gateway fetch <name>` |
 | A model has no thinking levels or is missing xhigh/max | `/ai-gateway overrides` → `Add override`, enable thinking and the extended levels supported by your backend, then select a level with `/thinking` |

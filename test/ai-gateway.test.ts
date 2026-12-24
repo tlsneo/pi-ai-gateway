@@ -12,6 +12,7 @@ import aiGatewayExtension, {
   configPath,
   createGatewayConfig,
   filterModelIds,
+  findPiAiDataDir,
   gatewayCommand,
   loadCache,
   loadConfig,
@@ -20,6 +21,7 @@ import aiGatewayExtension, {
   refreshGateways,
   registerGateway,
   resolveModelApi,
+  saveCache,
   saveConfig,
   toPositiveInt,
   validateGateway,
@@ -96,11 +98,8 @@ test("gatewayCommand: blank args opens an interactive menu", async () => {
 test("overrides TUI: saves extended levels, preserves metadata, and re-registers", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ai-gateway-thinking-"));
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
-  const previousFetch = globalThis.fetch;
   process.env.PI_CODING_AGENT_DIR = dir;
-  globalThis.fetch = async (input) => String(input).endsWith("/v1/models")
-    ? new Response(JSON.stringify({ data: [{ id: "test-thinking" }] }))
-    : new Response("not found", { status: 404 });
+  saveCache({ gw: ["test-thinking"] });
 
   try {
     for (const scenario of [
@@ -176,7 +175,6 @@ test("overrides TUI: saves extended levels, preserves metadata, and re-registers
       assert.deepEqual(registered?.thinkingLevelMap, expectedMap);
     }
   } finally {
-    globalThis.fetch = previousFetch;
     if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
     fs.rmSync(dir, { recursive: true, force: true });
@@ -266,6 +264,33 @@ test("filterModelIds: removes noise models", () => {
 // ---------------------------------------------------------------------------
 // buildCatalogIndex / borrowMeta
 // ---------------------------------------------------------------------------
+
+test("findPiAiDataDir: resolves hoisted and nested pi-ai from the running Pi entry", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ai-gateway-pi-"));
+  const originalEntry = process.argv[1];
+  t.after(() => {
+    process.argv[1] = originalEntry;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const agent = path.join(dir, "node_modules", "@earendil-works", "pi-coding-agent");
+  const cli = path.join(agent, "dist", "bundle", "cli.js");
+  fs.mkdirSync(path.dirname(cli), { recursive: true });
+  fs.writeFileSync(cli, "");
+  process.argv[1] = cli;
+  if (process.platform !== "win32") {
+    process.argv[1] = path.join(dir, "pi");
+    fs.symlinkSync(cli, process.argv[1]);
+  }
+
+  for (const root of [dir, agent]) {
+    const pkg = path.join(root, "node_modules", "@earendil-works", "pi-ai");
+    const data = path.join(pkg, "dist", "providers", "data");
+    fs.mkdirSync(data, { recursive: true });
+    fs.writeFileSync(path.join(pkg, "package.json"), JSON.stringify({ exports: { ".": { import: "./dist/index.js" } } }));
+    assert.equal(findPiAiDataDir(), fs.realpathSync(data));
+  }
+});
 
 function makeFixtureDir(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ai-gateway-test-"));
